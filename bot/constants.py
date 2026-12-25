@@ -49,6 +49,76 @@ ARABIC_LETTERS: Dict[str, str] = {
     "ء": "",
 }
 
+# Standard Arabic MCQ ordering (أ، ب، ج، د، هـ، و، ز، ح)
+ARABIC_ABJAD_LETTERS: Dict[str, str] = {
+    "أ": "A",
+    "ا": "A",
+    "إ": "A",
+    "آ": "A",
+    "ب": "B",
+    "ج": "C",
+    "د": "D",
+    "ه": "E",
+    "هـ": "E",
+    "ة": "E",
+    "و": "F",
+    "ز": "G",
+    "ح": "H",
+}
+
+# Alphabetical (Hijaa'i) Arabic MCQ ordering (أ، ب، ت، ث، ج، ح، خ، د)
+ARABIC_HIJAAI_LETTERS: Dict[str, str] = {
+    "أ": "A",
+    "ا": "A",
+    "إ": "A",
+    "آ": "A",
+    "ب": "B",
+    "ت": "C",
+    "ث": "D",
+    "ج": "E",
+    "ح": "F",
+    "خ": "G",
+    "د": "H",
+}
+
+# Allowlists for safe dynamic SQL updates
+USER_SETTINGS_ALLOWED_COLUMNS: Set[str] = {
+    "default_target",
+    "default_target_title",
+    "delete_source",
+    "ai_enabled",
+    "ai_model",
+    "ai_provider",
+    "ai_count",
+    "preferred_language",
+    "ai_specialty",
+    "delivery_mode",
+    "share_mode",
+    "show_explanation",
+    "confirmation_message",
+    "ai_tool_mode",
+    "fun_breaks",
+    "fun_interval",
+    "fun_style",
+    "difficulty",
+    "exam_instant_explain",
+    "is_banned",
+    "is_vip",
+    "display_name",
+    "username",
+    "last_seen",
+}
+
+GROUP_SETTINGS_ALLOWED_COLUMNS: Set[str] = {
+    "title",
+    "auto_parse",
+    "fun_breaks",
+    "fun_interval",
+    "fun_style",
+    "language",
+    "updated_at",
+}
+
 QUESTION_PREFIXES = [
     "Q", "Question", "س", "سؤال", "MCQ", "Multiple Choice", "اختبار", "اختر", "أسئلة", "Questions", "السؤال"
 ]

@@ -1,5 +1,6 @@
 """
-Queue manager, background sender workers, rate limiters, and Telegram dispatcher.
+Queue manager, dual-mode Telegram dispatcher (direct serverless delivery for Vercel webhooks
+and background worker queues for long-polling deployments), TTL chat-type cache, and rate limiting.
 """
 
 import asyncio
@@ -18,8 +19,26 @@ try:
     from telegram.ext import ContextTypes
 except ImportError:
     telegram = None
+
     class _Mock:
-        pass
+        PRIVATE = "private"
+        GROUP = "group"
+        SUPERGROUP = "supergroup"
+        CHANNEL = "channel"
+        QUIZ = "quiz"
+        DEFAULT_TYPE = object
+
+    class _MockError:
+        class RetryAfter(Exception):
+            retry_after = 1
+
+        class BadRequest(Exception):
+            pass
+
+    class _MockTg:
+        error = _MockError
+
+    telegram = _MockTg()
     Message = _Mock
     Poll = _Mock
     ChatType = _Mock
@@ -27,8 +46,8 @@ except ImportError:
 
 from bot.config import (
     AI_DEFAULT_COUNT,
-    CONCURRENT_UPDATES,
     DEFAULT_DELETE_SOURCE,
+    DIRECT_DELIVERY,
     FAST_SEND_INTERVAL,
     GLOBAL_SEND_LIMIT,
     MAX_CONCURRENT_SEND,
@@ -42,13 +61,14 @@ from bot.config import (
     UserSettings,
 )
 from bot.database import (
+    get_group_settings,
     get_user_settings,
     record_stats,
     save_quiz,
 )
 from bot.i18n.texts import get_text
 from bot.keyboards.inline import build_quiz_keyboard
-from bot.parsers.mcq_parser import parse_mcq, validate_mcq
+from bot.parsers.mcq_parser import parse_mcq_with_report, validate_mcq
 from bot.services.ai_service import (
     ai_service_available,
     generate_ai_tool_text,
@@ -73,18 +93,42 @@ quiz_answer_rotation_state: Dict[str, int] = defaultdict(int)
 group_interlude_state: Dict[str, Dict[str, int]] = defaultdict(dict)
 group_interlude_lock = asyncio.Lock()
 
+# Chat metadata cache: str(target) -> (chat_type, expires_at)
+_CHAT_TYPE_CACHE_TTL = 600.0
+_chat_type_cache: Dict[str, Tuple[str, float]] = {}
+
+
+def clear_chat_type_cache() -> None:
+    """Clear the cached target chat types."""
+    _chat_type_cache.clear()
+
 
 async def resolve_target_chat(bot, target: Target):
     try:
-        return await bot.get_chat(target)
+        chat = await bot.get_chat(target)
+        if chat is not None:
+            ctype = getattr(chat, "type", "") or ""
+            if ctype:
+                _chat_type_cache[str(target)] = (ctype, time.monotonic() + _CHAT_TYPE_CACHE_TTL)
+        return chat
     except Exception as exc:
         logger.warning("Could not resolve target chat %s: %s", target, exc)
         return None
 
 
 async def resolve_target_chat_type(bot, target: Target) -> str:
+    key = str(target)
+    now = time.monotonic()
+    cached = _chat_type_cache.get(key)
+    if cached and cached[1] > now:
+        return cached[0]
     chat = await resolve_target_chat(bot, target)
-    return getattr(chat, "type", "") if chat else ""
+    ctype = getattr(chat, "type", "") if chat else ""
+    if ctype:
+        if len(_chat_type_cache) > 2000:
+            _chat_type_cache.clear()
+        _chat_type_cache[key] = (ctype, now + _CHAT_TYPE_CACHE_TTL)
+    return ctype
 
 
 def prepare_quiz_poll_payload(item: SendItem, target: Target) -> Tuple[List[str], int]:
@@ -112,6 +156,126 @@ def prepare_quiz_poll_payload(item: SendItem, target: Target) -> Tuple[List[str]
     return shuffled, desired_position
 
 
+async def deliver_quiz_item(
+    item: SendItem,
+    context: ContextTypes.DEFAULT_TYPE,
+    *,
+    max_retries: int = 3,
+    serverless_cap: bool = False,
+) -> bool:
+    """Deliver a single SendItem directly to Telegram and persist quiz + stats."""
+    target = item.target
+    attempts = 0
+    while attempts < max(1, max_retries):
+        attempts += 1
+        try:
+            async with global_send_semaphore:
+                target_chat_type = await resolve_target_chat_type(context.bot, target)
+                poll_options, poll_correct_index = prepare_quiz_poll_payload(item, target)
+                explanation_payload = (item.explanation or "").strip()[:200] if item.explanation else None
+
+                sent_message = await context.bot.send_poll(
+                    chat_id=target,
+                    question=item.question,
+                    options=poll_options,
+                    type=Poll.QUIZ,
+                    correct_option_id=poll_correct_index,
+                    explanation=explanation_payload,
+                    is_anonymous=target_chat_type == ChatType.CHANNEL,
+                )
+
+                await save_quiz(
+                    quiz_id=item.quiz_id,
+                    question=item.question,
+                    options=poll_options,
+                    correct_option=poll_correct_index,
+                    user_id=item.owner_user_id,
+                    explanation=item.explanation,
+                    category=item.category,
+                )
+
+                owner_settings = (
+                    await get_user_settings(item.owner_user_id)
+                    if item.owner_user_id
+                    else UserSettings(
+                        default_target=None,
+                        default_target_title="",
+                        delete_source=DEFAULT_DELETE_SOURCE,
+                        ai_enabled=True,
+                        ai_model=OPENAI_MODEL,
+                        ai_provider="auto",
+                        ai_count=AI_DEFAULT_COUNT,
+                        preferred_language="auto",
+                        ai_specialty="",
+                        delivery_mode="rich",
+                        share_mode="both",
+                        show_explanation=True,
+                        confirmation_message=QUIZ_CONFIRMATION_MESSAGE,
+                        ai_tool_mode="quiz",
+                        fun_breaks=False,
+                        fun_interval=6,
+                        fun_style="mixed",
+                    )
+                )
+
+                if item.delete_source and item.source_chat_id and item.source_message_id:
+                    delete_key = (item.source_chat_id, item.source_message_id)
+                    if (
+                        delete_key not in deleted_source_messages
+                        and should_delete_source_message(item.delete_source, item.source_chat_type, item.source_chat_id)
+                    ):
+                        with contextlib.suppress(Exception):
+                            await context.bot.delete_message(chat_id=item.source_chat_id, message_id=item.source_message_id)
+                            deleted_source_messages.add(delete_key)
+                            if len(deleted_source_messages) > 5000:
+                                deleted_source_messages.clear()
+
+                sent_chat = getattr(sent_message, "chat", None)
+                await record_stats(
+                    user_id=item.owner_user_id,
+                    target=target,
+                    chat_type=getattr(sent_chat, "type", target_chat_type) or "",
+                    title=resolve_chat_title(sent_chat),
+                )
+
+                if owner_settings.confirmation_message and owner_settings.delivery_mode != "fast":
+                    keyboard = await build_quiz_keyboard(
+                        context,
+                        quiz_id=item.quiz_id,
+                        lang=item.lang,
+                        include_explanation=bool(item.explanation) and owner_settings.show_explanation,
+                        share_mode=owner_settings.share_mode,
+                        question=item.question,
+                    )
+                    with contextlib.suppress(Exception):
+                        await context.bot.send_message(
+                            chat_id=target,
+                            text=get_text("quiz_sent", item.lang),
+                            reply_markup=keyboard,
+                        )
+
+                await maybe_send_group_interlude(context, target, target_chat_type, owner_settings, item.lang)
+
+                wait_interval = FAST_SEND_INTERVAL if owner_settings.delivery_mode == "fast" else SEND_INTERVAL
+                if wait_interval > 0:
+                    await asyncio.sleep(min(wait_interval, 0.5) if serverless_cap else wait_interval)
+                return True
+        except telegram.error.RetryAfter as exc:
+            raw_wait = float(getattr(exc, "retry_after", 1)) + 0.5
+            retry_wait = min(raw_wait, 15.0) if serverless_cap else raw_wait
+            logger.warning("Flood control hit for target %s (attempt %s/%s). Waiting %.1fs...", target, attempts, max_retries, retry_wait)
+            await asyncio.sleep(retry_wait)
+        except telegram.error.BadRequest as exc:
+            logger.warning("BadRequest while sending poll to %s: %s", target, exc)
+            return False
+        except Exception as exc:
+            logger.exception("Error sending poll to %s: %s", target, exc)
+            if attempts >= max_retries:
+                return False
+            await asyncio.sleep(1.0 if serverless_cap else 2.5)
+    return False
+
+
 def ensure_sender(target: Target, context: ContextTypes.DEFAULT_TYPE) -> None:
     active_tasks = [task for task in sender_tasks[target] if not task.done()]
     sender_tasks[target] = active_tasks
@@ -127,92 +291,11 @@ async def _sender(target: Target, context: ContextTypes.DEFAULT_TYPE, worker_idx
     try:
         while True:
             item: SendItem = await send_queues[target].get()
-            async with global_send_semaphore:
-                try:
-                    target_chat_type = await resolve_target_chat_type(context.bot, target)
-                    poll_options, poll_correct_index = prepare_quiz_poll_payload(item, target)
-                    
-                    # Pass explanation directly into Telegram quiz poll (up to 200 chars supported natively)
-                    explanation_payload = (item.explanation or "").strip()[:200] if item.explanation else None
-
-                    sent_message = await context.bot.send_poll(
-                        chat_id=target,
-                        question=item.question,
-                        options=poll_options,
-                        type=Poll.QUIZ,
-                        correct_option_id=poll_correct_index,
-                        explanation=explanation_payload,
-                        is_anonymous=target_chat_type == ChatType.CHANNEL,
-                    )
-
-                    await save_quiz(
-                        quiz_id=item.quiz_id,
-                        question=item.question,
-                        options=poll_options,
-                        correct_option=poll_correct_index,
-                        user_id=item.owner_user_id,
-                        explanation=item.explanation,
-                    )
-                    
-                    owner_settings = await get_user_settings(item.owner_user_id) if item.owner_user_id else UserSettings(
-                        None, "", DEFAULT_DELETE_SOURCE, True, OPENAI_MODEL, "auto",
-                        AI_DEFAULT_COUNT, "auto", "", "rich", "both", True,
-                        QUIZ_CONFIRMATION_MESSAGE, "quiz", False, 6, "mixed"
-                    )
-
-                    if item.delete_source and item.source_chat_id and item.source_message_id:
-                        delete_key = (item.source_chat_id, item.source_message_id)
-                        if (
-                            delete_key not in deleted_source_messages
-                            and should_delete_source_message(item.delete_source, item.source_chat_type, item.source_chat_id)
-                        ):
-                            with contextlib.suppress(Exception):
-                                await context.bot.delete_message(chat_id=item.source_chat_id, message_id=item.source_message_id)
-                                deleted_source_messages.add(delete_key)
-                                if len(deleted_source_messages) > 5000:
-                                    deleted_source_messages.clear()
-
-                    await record_stats(
-                        user_id=item.owner_user_id,
-                        target=target,
-                        chat_type=sent_message.chat.type,
-                        title=resolve_chat_title(sent_message.chat),
-                    )
-
-                    if owner_settings.confirmation_message and owner_settings.delivery_mode != "fast":
-                        keyboard = await build_quiz_keyboard(
-                            context,
-                            quiz_id=item.quiz_id,
-                            lang=item.lang,
-                            include_explanation=bool(item.explanation) and owner_settings.show_explanation,
-                            share_mode=owner_settings.share_mode,
-                            question=item.question,
-                        )
-                        with contextlib.suppress(Exception):
-                            await context.bot.send_message(
-                                chat_id=target,
-                                text=get_text("quiz_sent", item.lang),
-                                reply_markup=keyboard,
-                            )
-
-                    await maybe_send_group_interlude(context, target, target_chat_type, owner_settings, item.lang)
-
-                    wait_interval = FAST_SEND_INTERVAL if owner_settings.delivery_mode == "fast" else SEND_INTERVAL
-                    if wait_interval > 0:
-                        await asyncio.sleep(wait_interval)
-                except telegram.error.RetryAfter as exc:
-                    retry_wait = exc.retry_after + 0.5
-                    logger.warning("Flood control hit for target %s. Waiting %s seconds...", target, retry_wait)
-                    # Re-queue item to not lose it
-                    with contextlib.suppress(Exception):
-                        await send_queues[target].put(item)
-                    await asyncio.sleep(retry_wait)
-                except telegram.error.BadRequest as exc:
-                    logger.warning("BadRequest while sending poll to %s: %s", target, exc)
-                    await asyncio.sleep(1)
-                except Exception as exc:
-                    logger.exception("Error sending poll to %s: %s", target, exc)
-                    await asyncio.sleep(3)
+            try:
+                await deliver_quiz_item(item, context, max_retries=3, serverless_cap=False)
+            finally:
+                with contextlib.suppress(ValueError):
+                    send_queues[target].task_done()
     except asyncio.CancelledError:
         logger.info("Sender task cancelled for %s worker %s", target, worker_idx)
         raise
@@ -228,9 +311,12 @@ async def enqueue_quiz_items(
     source_chat_type: str = "",
     source_message_id: Optional[int] = None,
     delete_source: bool = False,
+    category: str = "",
+    direct: Optional[bool] = None,
 ) -> int:
-    """Validate, digest, and queue quizzes for target delivery."""
-    queued = 0
+    """Validate and deliver quizzes immediately (serverless/webhook) or queue for background workers (polling)."""
+    use_direct = DIRECT_DELIVERY if direct is None else bool(direct)
+    items: List[SendItem] = []
     for item in quizzes:
         question = item[0]
         options = item[1]
@@ -239,7 +325,7 @@ async def enqueue_quiz_items(
         if not validate_mcq(question, options):
             continue
         quiz_id = hashlib.md5((question + ":::" + ":::".join(options)).encode()).hexdigest()
-        await send_queues[target].put(
+        items.append(
             SendItem(
                 target=target,
                 question=question,
@@ -253,8 +339,28 @@ async def enqueue_quiz_items(
                 source_message_id=source_message_id,
                 delete_source=delete_source,
                 lang=lang,
+                category=category,
             )
         )
+
+    if not items:
+        return 0
+
+    if use_direct:
+        delivered = 0
+        deadline = time.monotonic() + 200.0
+        for send_item in items:
+            if time.monotonic() >= deadline:
+                logger.warning("Direct delivery time budget reached after %s/%s items", delivered, len(items))
+                break
+            ok = await deliver_quiz_item(send_item, context, max_retries=3, serverless_cap=True)
+            if ok:
+                delivered += 1
+        return delivered
+
+    queued = 0
+    for send_item in items:
+        await send_queues[target].put(send_item)
         queued += 1
     if queued:
         ensure_sender(target, context)
@@ -271,21 +377,26 @@ async def enqueue_mcq(
     notify_fail: bool = False,
     text_override: Optional[str] = None,
 ) -> bool:
-    """Parse text and enqueue questions."""
+    """Parse text and enqueue/deliver questions with skipped-block reporting."""
     raw_message_text = extract_message_text(message)
     try:
-        settings = await get_user_settings(owner_user_id) if owner_user_id else UserSettings(
-            None, "", DEFAULT_DELETE_SOURCE, True, OPENAI_MODEL, "auto", AI_DEFAULT_COUNT, "auto", "", "rich", "both", True, QUIZ_CONFIRMATION_MESSAGE, "quiz", False, 6, "mixed"
-        )
+        settings = await get_user_settings(owner_user_id) if owner_user_id else UserSettings()
     except Exception:
-        settings = UserSettings(None, "", DEFAULT_DELETE_SOURCE, True, OPENAI_MODEL, "auto", AI_DEFAULT_COUNT, "auto", "", "rich", "both", True, QUIZ_CONFIRMATION_MESSAGE, "quiz", False, 6, "mixed")
-    lang = settings.preferred_language if settings.preferred_language in {"ar", "en"} else infer_lang(getattr(message.from_user, "language_code", None), raw_message_text)
+        settings = UserSettings()
+    lang = (
+        settings.preferred_language
+        if settings.preferred_language in {"ar", "en"}
+        else infer_lang(getattr(getattr(message, "from_user", None), "language_code", None), raw_message_text)
+    )
 
     target = explicit_target or settings.default_target or message.chat.id
     raw_text = text_override if text_override is not None else raw_message_text
 
     try:
-        results = parse_mcq(raw_text)
+        report = parse_mcq_with_report(raw_text)
+        results = report["valid"]
+        skipped = report["skipped"]
+        categories = report["categories"]
     except Exception as exc:
         logger.exception("Parsing failed: %s", exc)
         if notify_fail:
@@ -299,17 +410,11 @@ async def enqueue_mcq(
                 await message.reply_text(get_text("no_q", lang))
         return False
 
-    quiz_items = []
-    for res in results:
-        if len(res) >= 4:
-            quiz_items.append(res[:4])
-        else:
-            quiz_items.append((res[0], res[1], res[2], ""))
-
+    first_category = next((c for c in categories if c), "")
     try:
         queued = await enqueue_quiz_items(
             target=target,
-            quizzes=quiz_items,
+            quizzes=results,
             context=context,
             owner_user_id=owner_user_id,
             lang=lang,
@@ -317,17 +422,21 @@ async def enqueue_mcq(
             source_chat_type=message.chat.type,
             source_message_id=message.message_id,
             delete_source=should_delete_source_message(settings.delete_source, message.chat.type, message.chat.id),
+            category=first_category,
         )
         if queued > 0 and is_private:
             with contextlib.suppress(Exception):
-                await message.reply_text(get_text("batch_success", lang, count=queued))
+                if skipped:
+                    await message.reply_text(get_text("parse_report_partial", lang, valid=queued, skipped=len(skipped)))
+                else:
+                    await message.reply_text(get_text("batch_success", lang, count=queued))
     except asyncio.QueueFull:
         if notify_fail:
             with contextlib.suppress(Exception):
                 await message.reply_text(get_text("queue_full", lang))
         return False
 
-    return True
+    return queued > 0
 
 
 async def maybe_send_group_interlude(
@@ -337,9 +446,24 @@ async def maybe_send_group_interlude(
     owner_settings: UserSettings,
     lang: str,
 ) -> None:
-    if not owner_settings.fun_breaks or target_chat_type not in {ChatType.GROUP, ChatType.SUPERGROUP}:
+    if target_chat_type not in {ChatType.GROUP, ChatType.SUPERGROUP}:
         return
+
+    fun_enabled = owner_settings.fun_breaks
     interval = max(1, min(30, int(owner_settings.fun_interval or 6)))
+    fun_style = owner_settings.fun_style
+
+    if isinstance(target, int) and target < 0:
+        with contextlib.suppress(Exception):
+            gcfg = await get_group_settings(target)
+            if gcfg.get("fun_breaks"):
+                fun_enabled = True
+                interval = max(1, min(30, int(gcfg.get("fun_interval") or interval)))
+                fun_style = gcfg.get("fun_style") or fun_style
+
+    if not fun_enabled:
+        return
+
     key = str(target)
     should_fire = False
     async with group_interlude_lock:
@@ -354,7 +478,7 @@ async def maybe_send_group_interlude(
     if not should_fire:
         return
 
-    selected_style = normalize_fun_style(owner_settings.fun_style)
+    selected_style = normalize_fun_style(fun_style)
     if selected_style == "mixed":
         fun_tool = random.choice(["trivia", "joke", "riddle", "icebreaker", "poll", "study"])
     else:

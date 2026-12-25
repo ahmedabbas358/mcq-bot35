@@ -1,5 +1,7 @@
 """
-Callback query handler for inline menus, panel toggles, settings, explanations, and exams.
+Callback query handler for inline menus, admin dashboard, quiz bank, group settings,
+persistent question wizard, settings toggles, exports, and persistent interactive exams.
+Fixes the premature query.answer() bug by answering exactly once per callback.
 """
 
 import asyncio
@@ -12,15 +14,14 @@ try:
     from telegram.ext import ContextTypes
 except ImportError:
     class _Mock:
-        pass
+        DEFAULT_TYPE = object
     Update = _Mock
     ContextTypes = _Mock
 
-from bot.config import (
-    OPENAI_MODEL,
-    UserSettings,
-)
+from bot.config import OPENAI_MODEL
 from bot.constants import AI_PROVIDER_CATALOG
+from bot.core.formatting import esc, safe_edit, safe_reply
+from bot.core.middleware import enforce_guards, is_admin
 from bot.database import (
     DB,
     fetch_quiz,
@@ -30,6 +31,8 @@ from bot.database import (
     save_exam_result,
     update_user_settings,
 )
+from bot.handlers.admin import handle_admin_callback
+from bot.handlers.bank import handle_bank_callback, handle_group_callback
 from bot.handlers.commands import (
     build_ai_status_text,
     build_free_models_text,
@@ -40,6 +43,7 @@ from bot.handlers.commands import (
     create_handler,
     exam_handler,
     format_handler,
+    launch_exam_for_user,
     leaderboard_handler,
 )
 from bot.i18n.texts import get_text
@@ -59,18 +63,20 @@ from bot.keyboards.inline import (
     build_share_keyboard,
     build_study_keyboard,
     build_tools_keyboard,
-    build_wizard_skip_keyboard,
+    build_wizard_confirm_keyboard,
 )
 from bot.services.exam_service import (
-    finish_exam,
+    finish_exam_async,
     generate_progress_bar,
-    get_exam,
+    get_exam_async,
+    save_exam_async,
 )
 from bot.services.exporter import create_export_file
 from bot.services.wizard_service import (
-    cancel_wizard,
+    cancel_wizard_async,
     finish_wizard_and_publish,
-    get_wizard,
+    get_wizard_async,
+    save_wizard_async,
 )
 from bot.utils.helpers import (
     format_target_label,
@@ -123,349 +129,404 @@ async def edit_panel(query, user_id: int, lang: str, panel: str) -> None:
     }
     crumb = breadcrumbs.get(panel, "")
     display_text = f"📍 *{crumb}*\n───────────────────────\n\n{text}" if crumb else text
-    with contextlib.suppress(Exception):
-        await query.edit_message_text(display_text, reply_markup=keyboard, parse_mode="Markdown")
+    await safe_edit(query, display_text, reply_markup=keyboard, parse_mode="Markdown")
 
 
 async def callback_query_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     if not query:
         return
-    with contextlib.suppress(Exception):
-        await query.answer()
 
     data = query.data or ""
     user = update.effective_user
     chat = update.effective_chat
     lang = await resolve_user_lang(user.id, getattr(user, "language_code", None), "") if user else "en"
 
-    # Navigation & Home
-    if data in {"home", "start"}:
-        with contextlib.suppress(Exception):
-            await query.edit_message_text(get_text("start", lang), reply_markup=build_main_keyboard(lang))
+    if not await enforce_guards(update, context, lang=lang, is_callback=True):
         return
-    if data == "help":
-        with contextlib.suppress(Exception):
-            await query.edit_message_text(get_text("help", lang), reply_markup=build_main_keyboard(lang))
-        return
-    if data == "examples":
-        with contextlib.suppress(Exception):
-            await query.edit_message_text(f"{get_text('examples', lang)}\n\n{get_text('free_ai_help', lang)}", reply_markup=build_main_keyboard(lang))
-        return
-    if data == "cmd:create":
-        await create_handler(update, context)
-        return
-    if data == "wiz:cancel" and user:
-        cancel_wizard(user.id)
-        text = "❌ تم إلغاء إنشاء السؤال بنجاح." if lang == "ar" else "❌ Question creation canceled."
-        with contextlib.suppress(Exception):
-            await query.edit_message_text(text, reply_markup=build_main_keyboard(lang))
-        return
-    if data.startswith("wiz_ans:") and user:
-        wizard = get_wizard(user.id)
-        if not wizard:
-            with contextlib.suppress(Exception):
-                await query.answer("انتهت جلسة إنشاء السؤال أو تم إلغاؤها." if lang == "ar" else "Wizard expired or canceled.", show_alert=True)
+
+    answered = False
+
+    async def answer_once(text: str = "", show_alert: bool = False) -> None:
+        nonlocal answered
+        if answered:
             return
-        idx = int(data.split(":")[1])
-        wizard.correct_option = idx
-        wizard.step = "explanation"
-        letter = chr(65 + idx)
-        chosen_text = wizard.options[idx] if idx < len(wizard.options) else ""
-        if lang == "ar":
-            prompt = (
-                "💡 *إضافة تفسير أو شرح تعليمي (اختياري)*\n"
-                "───────────────────────\n"
-                f"✅ تم تحديد الإجابة الصحيحة: *{letter}) {chosen_text}*\n\n"
-                "أرسل الآن نص *الشرح أو التفسير*، أو اضغط زر **تخطي** لنشر السؤال فوراً."
-            )
-        else:
-            prompt = (
-                "💡 *Add Educational Explanation (Optional)*\n"
-                "───────────────────────\n"
-                f"✅ Correct choice selected: *{letter}) {chosen_text}*\n\n"
-                "Send the *explanation text* now, or click **Skip** to publish immediately."
-            )
+        answered = True
         with contextlib.suppress(Exception):
-            await query.edit_message_text(prompt, reply_markup=build_wizard_skip_keyboard(lang), parse_mode="Markdown")
-        return
-    if data == "wiz:skip_explanation" and user and query.message:
-        wizard = get_wizard(user.id)
-        if not wizard:
+            if text:
+                await query.answer(text, show_alert=show_alert)
+            else:
+                await query.answer()
+
+    try:
+        # Admin Dashboard
+        if data.startswith("admin:") and user:
+            answered = await handle_admin_callback(query, user.id, lang, data, context)
             return
-        wizard.explanation = ""
-        await finish_wizard_and_publish(wizard, query.message, context)
-        return
-    if data == "cmd:exam":
-        await exam_handler(update, context)
-        return
-    if data == "cmd:leaderboard":
-        await leaderboard_handler(update, context)
-        return
-    if data == "cmd:format":
-        await format_handler(update, context)
-        return
-    if data == "tools" and user:
-        await edit_panel(query, user.id, lang, "tools")
-        return
-    if data == "study" and user:
-        await edit_panel(query, user.id, lang, "study")
-        return
-    if data == "providers" and user:
-        await edit_panel(query, user.id, lang, "providers")
-        return
-    if data == "freemodels" and user:
-        await edit_panel(query, user.id, lang, "freemodels")
-        return
-    if data == "fun" and user:
-        await edit_panel(query, user.id, lang, "fun")
-        return
 
-    # Free AI shortcut
-    if data == "freeai" and user:
-        provider, model = select_free_ai_profile()
-        updated = await update_user_settings(user.id, ai_provider=provider, ai_model=model, ai_enabled=True)
-        with contextlib.suppress(Exception):
-            await query.edit_message_text(build_ai_status_text(updated, lang), reply_markup=build_ai_status_keyboard(lang, updated))
-        return
-
-    # Panels
-    if data == "settings" or data.startswith("panel:"):
-        panel = "settings" if data == "settings" else data.split(":", 1)[1]
-        if user:
-            await edit_panel(query, user.id, lang, panel)
-        return
-
-    # Toggles
-    if data.startswith("toggle:") and user:
-        action = data.split(":", 1)[1]
-        settings = await get_user_settings(user.id)
-        if action == "ai":
-            await update_user_settings(user.id, ai_enabled=not settings.ai_enabled)
-        elif action == "delete":
-            await update_user_settings(user.id, delete_source=not settings.delete_source)
-        elif action == "explain":
-            await update_user_settings(user.id, show_explanation=not settings.show_explanation)
-        elif action == "confirm":
-            await update_user_settings(user.id, confirmation_message=not settings.confirmation_message)
-        elif action == "fun":
-            await update_user_settings(user.id, fun_breaks=not settings.fun_breaks)
-        
-        updated = await get_user_settings(user.id)
-        with contextlib.suppress(Exception):
-            await query.edit_message_text(build_settings_text(updated, lang), reply_markup=build_controls_keyboard(lang, updated))
-        return
-
-    # Set parameters
-    if data.startswith("set:") and user:
-        parts = data.split(":", 2)
-        if len(parts) == 3:
-            _, kind, value = parts
-            if kind == "language" and value in {"auto", "ar", "en"}:
-                await update_user_settings(user.id, preferred_language=value)
-                await edit_panel(query, user.id, value if value in {"ar", "en"} else lang, "language")
-                return
-            if kind == "delivery" and value in {"fast", "rich"}:
-                await update_user_settings(user.id, delivery_mode=value)
-                await edit_panel(query, user.id, lang, "delivery")
-                return
-            if kind == "share" and value in {"telegram", "web", "both"}:
-                await update_user_settings(user.id, share_mode=value)
-                await edit_panel(query, user.id, lang, "share")
-                return
-            if kind == "count" and value.isdigit():
-                await update_user_settings(user.id, ai_count=max(1, min(10, int(value))))
-                await edit_panel(query, user.id, lang, "count")
-                return
-            if kind == "provider":
-                provider = resolve_ai_provider_choice(value)
-                if provider:
-                    cur = await get_user_settings(user.id)
-                    sugg_model = AI_PROVIDER_CATALOG.get(provider, {}).get("default_model", "") or cur.ai_model
-                    if provider == "ollama" and (not sugg_model or sugg_model == OPENAI_MODEL):
-                        sugg_model = "qwen2.5:14b-instruct"
-                    await update_user_settings(user.id, ai_provider=provider, ai_model=sugg_model, ai_enabled=True)
-                    await edit_panel(query, user.id, lang, "providers")
-                return
-            if kind == "freemodel":
-                model = normalize_free_model(value)
-                if model:
-                    await update_user_settings(user.id, ai_provider="ollama", ai_model=model, ai_enabled=True)
-                    await edit_panel(query, user.id, lang, "freemodels")
-                return
-            if kind in {"tool", "studytool"}:
-                tool = resolve_ai_tool_choice(value)
-                if tool:
-                    await update_user_settings(user.id, ai_tool_mode=tool)
-                    await edit_panel(query, user.id, lang, "study" if kind == "studytool" else "tools")
-                return
-            if kind == "funstyle":
-                await update_user_settings(user.id, fun_style=normalize_fun_style(value))
-                await edit_panel(query, user.id, lang, "fun")
-                return
-            if kind == "funrate" and value.isdigit():
-                await update_user_settings(user.id, fun_interval=max(1, min(30, int(value))))
-                await edit_panel(query, user.id, lang, "fun")
-                return
-            if kind == "difficulty" and value in {"easy", "medium", "hard"}:
-                await update_user_settings(user.id, difficulty=value)
-                await edit_panel(query, user.id, lang, "difficulty")
-                return
-
-    # Stats
-    if data == "stats" and user:
-        conn = await DB.conn()
-        settings = await get_user_settings(user.id)
-        user_row = await (await conn.execute("SELECT sent FROM user_stats WHERE user_id=?", (user.id,))).fetchone()
-        total_row = await (await conn.execute("SELECT COALESCE(SUM(sent), 0) AS sent FROM target_stats")).fetchone()
-        text = get_text(
-            "stats",
-            lang,
-            private_count=user_row["sent"] if user_row else 0,
-            total_targets=total_row["sent"] if total_row else 0,
-            target=format_target_label(settings.default_target, settings.default_target_title, lang),
-        )
-        with contextlib.suppress(Exception):
-            await query.edit_message_text(text, reply_markup=build_main_keyboard(lang))
-        return
-
-    # Repost quiz
-    if data.startswith("repost:") and query.message:
-        quiz_id = data.split(":", 1)[1]
-        quiz = await fetch_quiz(quiz_id)
-        if quiz is None:
-            with contextlib.suppress(Exception):
-                await query.answer(get_text("quiz_missing", lang), show_alert=True)
+        # Quiz Bank Management
+        if (data.startswith("bank:") or data.startswith("bank_cat:") or data.startswith("bank_del:")) and user:
+            answered = await handle_bank_callback(query, user.id, lang, data)
             return
-        question, options, correct_option, explanation, owner_user_id = quiz
-        try:
-            owner_settings = await get_user_settings(owner_user_id) if owner_user_id else None
-            target = owner_settings.default_target if owner_settings and owner_settings.default_target else query.message.chat.id
-            await enqueue_quiz_items(
-                target=target,
-                quizzes=[(question, options, correct_option, explanation)],
-                context=context,
-                owner_user_id=owner_user_id,
+
+        # Group Settings
+        if data.startswith("grp:") and user:
+            answered = await handle_group_callback(query, chat, user.id, lang, data, context)
+            return
+
+        # Navigation & Home
+        if data in {"home", "start"}:
+            await safe_edit(query, get_text("start", lang), reply_markup=build_main_keyboard(lang), parse_mode=None)
+            return
+        if data == "help":
+            await safe_edit(query, get_text("help", lang), reply_markup=build_main_keyboard(lang), parse_mode=None)
+            return
+        if data == "examples":
+            await safe_edit(query, f"{get_text('examples', lang)}\n\n{get_text('free_ai_help', lang)}", reply_markup=build_main_keyboard(lang), parse_mode=None)
+            return
+        if data == "cmd:create":
+            await create_handler(update, context)
+            return
+        if data == "wiz:cancel" and user:
+            await cancel_wizard_async(user.id)
+            text = "❌ تم إلغاء إنشاء السؤال بنجاح." if lang == "ar" else "❌ Question creation canceled."
+            await safe_edit(query, text, reply_markup=build_main_keyboard(lang), parse_mode=None)
+            return
+        if data.startswith("wiz_ans:") and user:
+            wizard = await get_wizard_async(user.id)
+            if not wizard:
+                await answer_once("انتهت جلسة إنشاء السؤال أو تم إلغاؤها." if lang == "ar" else "Wizard expired or canceled.", show_alert=True)
+                return
+            idx = int(data.split(":")[1])
+            wizard.correct_option = max(0, min(len(wizard.options) - 1, idx)) if wizard.options else 0
+            wizard.step = "explanation"
+            await save_wizard_async(wizard)
+            letter = chr(65 + wizard.correct_option)
+            chosen_text = wizard.options[wizard.correct_option] if wizard.correct_option < len(wizard.options) else ""
+            if lang == "ar":
+                prompt = (
+                    "💡 <b>إضافة تفسير أو شرح تعليمي (اختياري)</b>\n"
+                    "───────────────────────\n"
+                    f"✅ تم تحديد الإجابة الصحيحة: <b>{letter}) {esc(chosen_text)}</b>\n\n"
+                    "أرسل الآن نص <b>الشرح أو التفسير</b>، أو اختر النشر الفوري / الحفظ في البنك فقط:"
+                )
+            else:
+                prompt = (
+                    "💡 <b>Add Educational Explanation (Optional)</b>\n"
+                    "───────────────────────\n"
+                    f"✅ Correct choice selected: <b>{letter}) {esc(chosen_text)}</b>\n\n"
+                    "Send the <b>explanation text</b> now, or choose Publish Now / Save to Bank Only:"
+                )
+            await safe_edit(query, prompt, reply_markup=build_wizard_confirm_keyboard(lang), parse_mode="HTML")
+            return
+        if data in {"wiz:skip_explanation", "wiz:save_only"} and user and query.message:
+            wizard = await get_wizard_async(user.id)
+            if not wizard:
+                await answer_once("انتهت جلسة إنشاء السؤال." if lang == "ar" else "Wizard session expired.", show_alert=True)
+                return
+            wizard.explanation = ""
+            await finish_wizard_and_publish(wizard, query.message, context, save_only=(data == "wiz:save_only"))
+            return
+        if data == "cmd:exam":
+            await exam_handler(update, context)
+            return
+        if data.startswith("exam_start:") and user and chat and query.message:
+            parts = data.split(":", 3)
+            source = parts[1] if len(parts) > 1 else "auto"
+            count = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 10
+            category = parts[3] if len(parts) > 3 else ""
+            await launch_exam_for_user(
+                target_msg=query.message,
+                user_id=user.id,
+                chat_id=chat.id,
                 lang=lang,
-                source_chat_id=None,
-                source_message_id=None,
-                delete_source=False,
+                source=source,
+                count=count,
+                category=category,
             )
-            with contextlib.suppress(Exception):
-                await query.answer(get_text("quiz_loaded", lang), show_alert=False)
-        except asyncio.QueueFull:
-            with contextlib.suppress(Exception):
-                await query.answer(get_text("queue_full", lang), show_alert=True)
-        return
-
-    # Explain popup/message
-    if data.startswith("explain:") and query.message:
-        quiz_id = data.split(":", 1)[1]
-        quiz = await fetch_quiz(quiz_id)
-        if quiz is None:
-            with contextlib.suppress(Exception):
-                await query.answer(get_text("quiz_missing", lang), show_alert=True)
             return
-        explanation = quiz[3]
-        if not explanation:
-            with contextlib.suppress(Exception):
-                await query.answer(get_text("explanation_missing", lang), show_alert=True)
+        if data == "cmd:leaderboard":
+            await leaderboard_handler(update, context)
             return
-        with contextlib.suppress(Exception):
-            await query.message.reply_text(f"💡 *{'التفسير' if lang == 'ar' else 'Explanation'}:*\n\n{explanation}", parse_mode="Markdown")
-        return
-
-    # Export formats
-    if data.startswith("export:") and user and query.message:
-        fmt = data.split(":", 1)[1]
-        quizzes = await fetch_user_quizzes(user.id, limit=200)
-        if not quizzes:
-            with contextlib.suppress(Exception):
-                await query.answer(get_text("export_empty", lang), show_alert=True)
+        if data == "cmd:format":
+            await format_handler(update, context)
             return
-        filename, data_bytes = create_export_file(quizzes, fmt)
-        file_obj = io.BytesIO(data_bytes)
-        file_obj.name = filename
-        caption = get_text("export_success", lang, count=len(quizzes))
-        with contextlib.suppress(Exception):
-            await query.message.reply_document(document=file_obj, caption=caption)
-        return
-
-    # Interactive Exam
-    if data.startswith("exam_ans:") and user and chat and query.message:
-        session = get_exam(user.id, chat.id)
-        if not session:
-            with contextlib.suppress(Exception):
-                await query.answer("انتهى الاختبار أو انتهت صلاحيته." if lang == "ar" else "Exam expired or finished.", show_alert=True)
-            return
-        parts = data.split(":")
-        q_idx = int(parts[1])
-        chosen_opt = int(parts[2])
-        if q_idx != session.current_index:
+        if data in {"tools", "study", "providers", "freemodels", "fun"} and user:
+            await edit_panel(query, user.id, lang, data)
             return
 
-        cur_quiz = session.quizzes[q_idx]
-        correct_idx = cur_quiz.get("correct_option", 0)
-        is_correct = chosen_opt == correct_idx
-        if is_correct:
-            session.correct_count += 1
-            feedback_note = "✅ إجابة صحيحة!" if session.lang == "ar" else "✅ Correct!"
-        else:
-            correct_label = chr(65 + correct_idx)
-            feedback_note = f"❌ إجابة خاطئة. الصحيح: {correct_label}" if session.lang == "ar" else f"❌ Wrong. Correct: {correct_label}"
-        session.answers_history.append(is_correct)
+        # Free AI shortcut
+        if data == "freeai" and user:
+            provider, model = select_free_ai_profile()
+            updated = await update_user_settings(user.id, ai_provider=provider, ai_model=model, ai_enabled=True)
+            await safe_edit(query, build_ai_status_text(updated, lang), reply_markup=build_ai_status_keyboard(lang, updated), parse_mode=None)
+            return
 
-        with contextlib.suppress(Exception):
-            await query.answer(feedback_note, show_alert=False)
+        # Panels
+        if data == "settings" or data.startswith("panel:"):
+            panel = "settings" if data == "settings" else data.split(":", 1)[1]
+            if user:
+                await edit_panel(query, user.id, lang, panel)
+            return
 
-        # Move to next question or finish
-        session.current_index += 1
-        if session.current_index >= len(session.quizzes):
-            # Finish exam
-            summary = finish_exam(user.id, chat.id)
-            if summary:
-                with contextlib.suppress(Exception):
-                    await save_exam_result(
-                        user_id=user.id,
-                        chat_id=chat.id,
-                        user_name=user.full_name or getattr(user, "username", "") or "Anonymous",
-                        score=summary["correct"],
-                        total=summary["total"],
-                        percentage=summary["score"],
-                        duration=summary.get("duration", 0),
+        # Toggles
+        if data.startswith("toggle:") and user:
+            action = data.split(":", 1)[1]
+            settings = await get_user_settings(user.id)
+            if action == "ai":
+                await update_user_settings(user.id, ai_enabled=not settings.ai_enabled)
+            elif action == "delete":
+                await update_user_settings(user.id, delete_source=not settings.delete_source)
+            elif action == "explain":
+                await update_user_settings(user.id, show_explanation=not settings.show_explanation)
+            elif action == "confirm":
+                await update_user_settings(user.id, confirmation_message=not settings.confirmation_message)
+            elif action == "fun":
+                await update_user_settings(user.id, fun_breaks=not settings.fun_breaks)
+
+            updated = await get_user_settings(user.id)
+            await safe_edit(query, build_settings_text(updated, lang), reply_markup=build_controls_keyboard(lang, updated), parse_mode=None)
+            return
+
+        # Set parameters
+        if data.startswith("set:") and user:
+            parts = data.split(":", 2)
+            if len(parts) == 3:
+                _, kind, value = parts
+                if kind == "language" and value in {"auto", "ar", "en"}:
+                    await update_user_settings(user.id, preferred_language=value)
+                    await edit_panel(query, user.id, value if value in {"ar", "en"} else lang, "language")
+                    return
+                if kind == "delivery" and value in {"fast", "rich"}:
+                    await update_user_settings(user.id, delivery_mode=value)
+                    await edit_panel(query, user.id, lang, "delivery")
+                    return
+                if kind == "share" and value in {"telegram", "web", "both"}:
+                    await update_user_settings(user.id, share_mode=value)
+                    await edit_panel(query, user.id, lang, "share")
+                    return
+                if kind == "count" and value.isdigit():
+                    await update_user_settings(user.id, ai_count=max(1, min(10, int(value))))
+                    await edit_panel(query, user.id, lang, "count")
+                    return
+                if kind == "provider":
+                    provider = resolve_ai_provider_choice(value)
+                    if provider:
+                        cur = await get_user_settings(user.id)
+                        sugg_model = AI_PROVIDER_CATALOG.get(provider, {}).get("default_model", "") or cur.ai_model
+                        if provider == "ollama" and (not sugg_model or sugg_model == OPENAI_MODEL):
+                            sugg_model = "qwen2.5:14b-instruct"
+                        await update_user_settings(user.id, ai_provider=provider, ai_model=sugg_model, ai_enabled=True)
+                        await edit_panel(query, user.id, lang, "providers")
+                    return
+                if kind == "freemodel":
+                    model = normalize_free_model(value)
+                    if model:
+                        await update_user_settings(user.id, ai_provider="ollama", ai_model=model, ai_enabled=True)
+                        await edit_panel(query, user.id, lang, "freemodels")
+                    return
+                if kind in {"tool", "studytool"}:
+                    tool = resolve_ai_tool_choice(value)
+                    if tool:
+                        await update_user_settings(user.id, ai_tool_mode=tool)
+                        await edit_panel(query, user.id, lang, "study" if kind == "studytool" else "tools")
+                    return
+                if kind == "funstyle":
+                    await update_user_settings(user.id, fun_style=normalize_fun_style(value))
+                    await edit_panel(query, user.id, lang, "fun")
+                    return
+                if kind == "funrate" and value.isdigit():
+                    await update_user_settings(user.id, fun_interval=max(1, min(30, int(value))))
+                    await edit_panel(query, user.id, lang, "fun")
+                    return
+                if kind == "difficulty" and value in {"easy", "medium", "hard"}:
+                    await update_user_settings(user.id, difficulty=value)
+                    await edit_panel(query, user.id, lang, "difficulty")
+                    return
+
+        # Stats
+        if data == "stats" and user:
+            be = await DB.backend()
+            settings = await get_user_settings(user.id)
+            user_row = await be.fetchone("SELECT sent FROM user_stats WHERE user_id=?", (user.id,))
+            total_row = await be.fetchone("SELECT COALESCE(SUM(sent), 0) AS sent FROM target_stats")
+            text = get_text(
+                "stats",
+                lang,
+                private_count=user_row["sent"] if user_row else 0,
+                total_targets=total_row["sent"] if total_row else 0,
+                target=format_target_label(settings.default_target, settings.default_target_title, lang),
+            )
+            await safe_edit(query, text, reply_markup=build_main_keyboard(lang), parse_mode=None)
+            return
+
+        # Repost quiz
+        if data.startswith("repost:") and query.message:
+            quiz_id = data.split(":", 1)[1]
+            quiz = await fetch_quiz(quiz_id)
+            if quiz is None:
+                await answer_once(get_text("quiz_missing", lang), show_alert=True)
+                return
+            question, options, correct_option, explanation, owner_user_id = quiz
+            try:
+                owner_settings = await get_user_settings(owner_user_id) if owner_user_id else None
+                target = owner_settings.default_target if owner_settings and owner_settings.default_target else query.message.chat.id
+                await enqueue_quiz_items(
+                    target=target,
+                    quizzes=[(question, options, correct_option, explanation)],
+                    context=context,
+                    owner_user_id=owner_user_id or (user.id if user else 0),
+                    lang=lang,
+                    source_chat_id=None,
+                    source_message_id=None,
+                    delete_source=False,
+                )
+                await answer_once(get_text("quiz_loaded", lang), show_alert=False)
+            except asyncio.QueueFull:
+                await answer_once(get_text("queue_full", lang), show_alert=True)
+            return
+
+        # Explain popup/message
+        if data.startswith("explain:") and query.message:
+            quiz_id = data.split(":", 1)[1]
+            quiz = await fetch_quiz(quiz_id)
+            if quiz is None:
+                await answer_once(get_text("quiz_missing", lang), show_alert=True)
+                return
+            explanation = quiz[3]
+            if not explanation:
+                await answer_once(get_text("explanation_missing", lang), show_alert=True)
+                return
+            await safe_reply(
+                query.message,
+                f"💡 <b>{'التفسير' if lang == 'ar' else 'Explanation'}:</b>\n\n{esc(explanation)}",
+                parse_mode="HTML",
+            )
+            return
+
+        # Export formats
+        if data.startswith("export:") and user and query.message:
+            fmt = data.split(":", 1)[1]
+            quizzes = await fetch_user_quizzes(None if is_admin(user.id) else user.id, limit=500)
+            if not quizzes:
+                await answer_once(get_text("export_empty", lang), show_alert=True)
+                return
+            filename, data_bytes = create_export_file(quizzes, fmt)
+            file_obj = io.BytesIO(data_bytes)
+            file_obj.name = filename
+            caption = get_text("export_success", lang, count=len(quizzes))
+            with contextlib.suppress(Exception):
+                await query.message.reply_document(document=file_obj, caption=caption)
+            return
+
+        # Interactive Exam (persisted in DB)
+        if data.startswith("exam_ans:") and user and chat and query.message:
+            session = await get_exam_async(user.id, chat.id)
+            if not session:
+                await answer_once("انتهى الاختبار أو انتهت صلاحيته." if lang == "ar" else "Exam expired or finished.", show_alert=True)
+                return
+            parts = data.split(":")
+            if len(parts) != 3:
+                return
+            q_idx = int(parts[1])
+            chosen_opt = int(parts[2])
+            if q_idx != session.current_index:
+                return
+
+            cur_quiz = session.quizzes[q_idx]
+            opts = cur_quiz.get("options") or []
+            correct_idx = int(cur_quiz.get("correct_option", 0) or 0)
+            is_correct = chosen_opt == correct_idx
+            if is_correct:
+                session.correct_count += 1
+                session.streak += 1
+                session.best_streak = max(session.best_streak, session.streak)
+                streak_note = f" 🔥{session.streak}" if session.streak >= 2 else ""
+                feedback_note = (f"✅ إجابة صحيحة!{streak_note}" if session.lang == "ar" else f"✅ Correct!{streak_note}")
+            else:
+                session.streak = 0
+                correct_label = chr(65 + correct_idx)
+                correct_text = str(opts[correct_idx]) if 0 <= correct_idx < len(opts) else ""
+                session.wrong_items.append({
+                    "question": cur_quiz.get("question", ""),
+                    "correct": f"{correct_label}) {correct_text}",
+                    "explanation": cur_quiz.get("explanation", ""),
+                })
+                feedback_note = f"❌ خطأ! الصحيح: {correct_label}" if session.lang == "ar" else f"❌ Wrong! Correct: {correct_label}"
+            session.answers_history.append(is_correct)
+
+            await answer_once(feedback_note[:190], show_alert=False)
+
+            session.current_index += 1
+            if session.current_index >= len(session.quizzes):
+                await save_exam_async(session)
+                summary = await finish_exam_async(user.id, chat.id)
+                if summary:
+                    with contextlib.suppress(Exception):
+                        await save_exam_result(
+                            user_id=user.id,
+                            chat_id=chat.id,
+                            user_name=user.full_name or getattr(user, "username", "") or "Anonymous",
+                            score=summary["correct"],
+                            total=summary["total"],
+                            percentage=summary["score"],
+                            duration=summary.get("duration", 0),
+                        )
+                    bar_display = f"\n\n📊 <b>{'سجل الإجابات' if session.lang == 'ar' else 'Answers'}:</b> [{summary.get('progress_bar', '')}]" if summary.get("progress_bar") else ""
+                    streak_display = f"\n🔥 <b>{'أطول سلسلة صحيحة' if session.lang == 'ar' else 'Best Streak'}:</b> {summary.get('best_streak', 0)}" if summary.get("best_streak", 0) >= 2 else ""
+                    review_lines = []
+                    for i, w in enumerate(summary.get("wrong_items", [])[:5], start=1):
+                        line = f"<b>{i}.</b> {esc(w['question'][:80])}\n   ✅ {esc(w['correct'])}"
+                        if w.get("explanation"):
+                            line += f"\n   💡 <i>{esc(w['explanation'][:100])}</i>"
+                        review_lines.append(line)
+                    review_block = ""
+                    if review_lines:
+                        review_block = f"\n\n<b>{esc(get_text('exam_review_header', session.lang))}</b>\n" + "\n".join(review_lines)
+
+                    result_text = (
+                        esc(
+                            get_text(
+                                "exam_finished",
+                                session.lang,
+                                total=summary["total"],
+                                correct=summary["correct"],
+                                wrong=summary["wrong"],
+                                score=summary["score"],
+                                feedback=summary["feedback"],
+                            ).replace("*", "")
+                        )
+                        + bar_display
+                        + streak_display
+                        + review_block
                     )
-                bar_display = f"\n\n📊 *سجل الإجابات:* [{summary.get('progress_bar', '')}]" if summary.get("progress_bar") else ""
-                result_text = get_text(
-                    "exam_finished",
-                    session.lang,
-                    total=summary["total"],
-                    correct=summary["correct"],
-                    wrong=summary["wrong"],
-                    score=summary["score"],
-                    feedback=summary["feedback"],
-                ) + bar_display
-                with contextlib.suppress(Exception):
-                    await query.edit_message_text(result_text, reply_markup=build_main_keyboard(session.lang), parse_mode="Markdown")
+                    await safe_edit(query, result_text, reply_markup=build_main_keyboard(session.lang), parse_mode="HTML")
+                return
+
+            await save_exam_async(session)
+            next_idx = session.current_index
+            next_quiz = session.quizzes[next_idx]
+            keyboard = build_exam_question_keyboard(next_quiz["options"], next_idx, len(session.quizzes), session.lang)
+            bar = generate_progress_bar(session.answers_history, len(session.quizzes))
+            expl_hint = ""
+            if not is_correct and session.instant_explain and cur_quiz.get("explanation"):
+                expl_hint = f"💡 <i>{esc(cur_quiz['explanation'][:140])}</i>\n\n"
+            header = (
+                f"🎯 <b>السؤال {next_idx + 1} من {len(session.quizzes)}</b> [{bar}]"
+                if session.lang == "ar"
+                else f"🎯 <b>Question {next_idx + 1} of {len(session.quizzes)}</b> [{bar}]"
+            )
+            next_text = f"{expl_hint}{header}\n───────────────────────\n\n{esc(next_quiz['question'])}"
+            await safe_edit(query, next_text, reply_markup=keyboard, parse_mode="HTML")
             return
 
-        # Show next question
-        next_idx = session.current_index
-        next_quiz = session.quizzes[next_idx]
-        keyboard = build_exam_question_keyboard(next_quiz["options"], next_idx, len(session.quizzes), session.lang)
-        bar = generate_progress_bar(session.answers_history, len(session.quizzes))
-        if session.lang == "ar":
-            next_text = f"🎯 *السؤال {next_idx + 1} من {len(session.quizzes)}* [{bar}]\n───────────────────────\n\n{next_quiz['question']}"
-        else:
-            next_text = f"🎯 *Question {next_idx + 1} of {len(session.quizzes)}* [{bar}]\n───────────────────────\n\n{next_quiz['question']}"
-        with contextlib.suppress(Exception):
-            await query.edit_message_text(next_text, reply_markup=keyboard, parse_mode="Markdown")
-        return
+        if data == "exam_quit" and user and chat:
+            await finish_exam_async(user.id, chat.id)
+            await safe_edit(query, "❌ تم إنهاء الاختبار." if lang == "ar" else "❌ Exam terminated.", reply_markup=build_main_keyboard(lang), parse_mode=None)
+            return
 
-    if data == "exam_quit" and user and chat:
-        finish_exam(user.id, chat.id)
-        with contextlib.suppress(Exception):
-            await query.edit_message_text("❌ تم إنهاء الاختبار." if lang == "ar" else "❌ Exam terminated.", reply_markup=build_main_keyboard(lang))
-        return
-
-    with contextlib.suppress(Exception):
-        await query.answer(get_text("unsupported", lang), show_alert=True)
+        await answer_once(get_text("unsupported", lang), show_alert=True)
+    finally:
+        if not answered:
+            with contextlib.suppress(Exception):
+                await query.answer()

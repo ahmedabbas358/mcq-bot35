@@ -1,12 +1,18 @@
 """
-Configuration settings, environment variables loader, and core data models.
+Configuration settings, environment variables loader, security helpers, and core data models.
 """
 
+import base64
 from dataclasses import dataclass
+import hashlib
+import hmac
 import os
-from typing import List, Optional, Union
+from pathlib import Path
+from typing import List, Optional, Set, Union
 
 Target = Union[int, str]
+
+BOT_VERSION = "3.0.0"
 
 
 def env_bool(name: str, default: str = "false") -> bool:
@@ -30,10 +36,28 @@ def env_float(name: str, default: str = "0.0") -> float:
         return float(default)
 
 
+def parse_admin_ids(raw: str) -> Set[int]:
+    """Parse comma/space-separated Telegram user IDs into a set of integers."""
+    ids: Set[int] = set()
+    if not raw:
+        return ids
+    for token in raw.replace(";", ",").replace(" ", ",").split(","):
+        cleaned = token.strip()
+        if not cleaned:
+            continue
+        if cleaned.lstrip("-").isdigit():
+            try:
+                ids.add(int(cleaned))
+            except ValueError:
+                continue
+    return ids
+
+
 def resolve_public_base_url(base_hint: str = "") -> str:
-    """Resolve the public domain URL from environment or hints."""
+    """Resolve the public production domain URL from environment or hints."""
     candidates = [
         os.getenv("PUBLIC_BASE_URL", ""),
+        os.getenv("VERCEL_PROJECT_PRODUCTION_URL", ""),
         os.getenv("RAILWAY_STATIC_URL", ""),
         os.getenv("RAILWAY_PUBLIC_DOMAIN", ""),
         os.getenv("RENDER_EXTERNAL_URL", ""),
@@ -58,8 +82,68 @@ def resolve_public_base_url(base_hint: str = "") -> str:
     return ""
 
 
-# Database & Limits
-DB_PATH = os.getenv("DB_PATH", "stats.db")
+def get_bot_token() -> str:
+    """Return configured Telegram bot token."""
+    return (os.getenv("TELEGRAM_BOT_TOKEN") or os.getenv("BOT_TOKEN") or "").strip()
+
+
+# Runtime & Serverless detection
+IS_VERCEL = env_bool("VERCEL", "false") or bool(os.getenv("VERCEL_ENV"))
+BOT_MODE = os.getenv("BOT_MODE", "webhook" if IS_VERCEL else "polling").strip().lower()
+DIRECT_DELIVERY = env_bool("DIRECT_DELIVERY", "true" if (IS_VERCEL or BOT_MODE == "webhook") else "false")
+
+
+def resolve_db_path() -> str:
+    """Resolve writable SQLite database path, falling back to /tmp on read-only serverless filesystems."""
+    configured = os.getenv("DB_PATH", "stats.db").strip() or "stats.db"
+    if not IS_VERCEL:
+        return configured
+    try:
+        parent = Path(configured).expanduser().resolve().parent
+        if parent.exists() and os.access(str(parent), os.W_OK):
+            return configured
+    except Exception:
+        pass
+    return "/tmp/mcq_bot_stats.db"
+
+
+def resolve_webhook_secret(bot_token: str = "") -> str:
+    """Return explicit WEBHOOK_SECRET or derive a deterministic URL-safe 48-char secret from bot token."""
+    explicit = os.getenv("WEBHOOK_SECRET", "").strip()
+    if explicit:
+        return explicit
+    token = (bot_token or get_bot_token()).strip()
+    if not token:
+        return ""
+    digest = hmac.new(token.encode("utf-8"), b"mcq-bot35-webhook-v3", hashlib.sha256).digest()
+    encoded = base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
+    return encoded[:48]
+
+
+# Database & Cloud Persistence
+DB_PATH = resolve_db_path()
+DATABASE_URL = (
+    os.getenv("DATABASE_URL")
+    or os.getenv("POSTGRES_URL")
+    or os.getenv("POSTGRES_PRISMA_URL")
+    or ""
+).strip()
+TURSO_DATABASE_URL = os.getenv("TURSO_DATABASE_URL", "").strip()
+TURSO_AUTH_TOKEN = os.getenv("TURSO_AUTH_TOKEN", "").strip()
+
+# Admin, Security, Quotas & Rate Limits
+ADMIN_USER_IDS: Set[int] = parse_admin_ids(
+    ",".join(filter(None, [os.getenv("ADMIN_USER_IDS", ""), os.getenv("OWNER_USER_ID", "")]))
+)
+ADMIN_SECRET = os.getenv("ADMIN_SECRET", "").strip()
+CRON_SECRET = os.getenv("CRON_SECRET", "").strip()
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip()
+DEFAULT_AI_DAILY_QUOTA = max(0, env_int("DEFAULT_AI_DAILY_QUOTA", "30"))
+RATE_LIMIT_REQUESTS = max(1, env_int("RATE_LIMIT_REQUESTS", "25"))
+RATE_LIMIT_WINDOW = max(5, env_int("RATE_LIMIT_WINDOW", "60"))
+AI_REQUEST_TIMEOUT = max(5.0, env_float("AI_REQUEST_TIMEOUT", "25.0"))
+
+# Limits & Queue settings
 MAX_QUEUE_SIZE = env_int("MAX_QUEUE_SIZE", "2500")
 SEND_INTERVAL = env_float("SEND_INTERVAL", "0.15")
 FAST_SEND_INTERVAL = env_float("FAST_SEND_INTERVAL", "0.03")
@@ -90,7 +174,7 @@ CONCURRENT_UPDATES = env_int("CONCURRENT_UPDATES", "64")
 GLOBAL_SEND_LIMIT = env_int("GLOBAL_SEND_LIMIT", "100")
 LONG_POLL_TIMEOUT = env_int("LONG_POLL_TIMEOUT", "30")
 
-# Public domain for previews
+# Public domain for previews & webhooks
 PUBLIC_BASE_URL = resolve_public_base_url()
 TELEGRAM_BOT_USERNAME = os.getenv("TELEGRAM_BOT_USERNAME", "").strip().lstrip("@")
 PORT = env_int("PORT", "8080")
@@ -101,21 +185,22 @@ class UserSettings:
     default_target: Optional[Target] = None
     default_target_title: str = ""
     delete_source: bool = DEFAULT_DELETE_SOURCE
-    ai_enabled: bool = False
+    ai_enabled: bool = True
     ai_model: str = OPENAI_MODEL
-    ai_provider: str = "openai"
+    ai_provider: str = "auto"
     ai_count: int = AI_DEFAULT_COUNT
     preferred_language: str = "auto"
-    ai_specialty: str = "general"
+    ai_specialty: str = ""
     delivery_mode: str = "rich"
-    share_mode: str = "telegram"
+    share_mode: str = "both"
     show_explanation: bool = True
     confirmation_message: bool = QUIZ_CONFIRMATION_MESSAGE
-    ai_tool_mode: str = "default"
+    ai_tool_mode: str = "quiz"
     fun_breaks: bool = False
     fun_interval: int = 6
     fun_style: str = "mixed"
     difficulty: str = "medium"
+    exam_instant_explain: bool = True
 
 
 @dataclass
@@ -132,3 +217,4 @@ class SendItem:
     source_chat_type: Optional[str]
     delete_source: bool
     explanation: str
+    category: str = ""

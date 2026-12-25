@@ -223,8 +223,28 @@ TEXTS: Dict[str, Dict[str, str]] = {
         "ar": "الصيغ المدعومة:\n1. الصيغة العادية:\nس: كم يساوي 2+2؟\nأ) 3\nب) 4\nج) 5\nالإجابة: ب\n\n2. بصيغة إنجليزية:\nQ: Largest planet?\nA) Mars\nB) Jupiter\nC) Venus\nAnswer: B\n\n3. خيارات مرقمة:\nQuestion: Largest planet?\n1) Mars\n2) Jupiter\n3) Venus\nCorrect Answer: 2\n\n4. صح أو خطأ:\nس: الشمس نجم.\nالإجابة: صح\n\n5. خيارات بنقاط:\nما هو H2O؟\n- أكسجين\n- ماء\n- هيدروجين\nالإجابة: ماء"
     },
     "health": {
-        "en": "Runtime health:\n- Memory: {memory_mb} MB\n- Active target queues: {active_targets}\n- Pending items: {pending_items}\n- Concurrent updates: {concurrent_updates}\n- Per-target send concurrency: {per_target}\n- Global send limit: {global_limit}",
-        "ar": "حالة التشغيل:\n- الذاكرة: {memory_mb} MB\n- عدد وجهات الإرسال النشطة: {active_targets}\n- العناصر المعلقة: {pending_items}\n- التحديثات المتزامنة: {concurrent_updates}\n- التوازي لكل وجهة: {per_target}\n- الحد العالمي للإرسال: {global_limit}"
+        "en": (
+            "Runtime health:\n"
+            "- Mode: {mode}\n"
+            "- Database: {db_backend} (persistent: {db_persistent})\n"
+            "- Memory: {memory_mb} MB\n"
+            "- Active target queues: {active_targets}\n"
+            "- Active senders: {active_senders}\n"
+            "- Pending items: {pending_items}\n"
+            "- AI available: {ai_available}\n"
+            "- Web preview: {web_preview}"
+        ),
+        "ar": (
+            "حالة التشغيل:\n"
+            "- الوضع: {mode}\n"
+            "- قاعدة البيانات: {db_backend} (دائمة: {db_persistent})\n"
+            "- الذاكرة: {memory_mb} MB\n"
+            "- وجهات الإرسال النشطة: {active_targets}\n"
+            "- المرسلات النشطة: {active_senders}\n"
+            "- العناصر المعلقة: {pending_items}\n"
+            "- الذكاء الاصطناعي: {ai_available}\n"
+            "- معاينة الويب: {web_preview}"
+        ),
     },
     "unsupported": {
         "en": "Unsupported action.",
@@ -393,6 +413,70 @@ TEXTS: Dict[str, Dict[str, str]] = {
     "menu_title": {
         "en": "🧭 *Main Navigation Menu*\n\nSelect a section below to get started:",
         "ar": "🧭 *القائمة الرئيسية التفاعلية*\n\nاختر أحد الأقسام أدناه للبدء والتحكم:"
+    },
+    "usage_difficulty": {
+        "en": "Choose the AI difficulty level:\n• `easy` — direct recall and basics\n• `medium` — balanced understanding\n• `hard` — deep analysis and edge cases",
+        "ar": "اختر مستوى صعوبة الأسئلة:\n• `easy` — سهل (مفاهيم أساسية)\n• `medium` — متوسط (فهم وتطبيق)\n• `hard` — متقدم (تحليل وحالات خاصة)"
+    },
+    "admin_only": {
+        "en": "This command is restricted to bot administrators.",
+        "ar": "هذا الأمر مخصص لمشرفي البوت فقط."
+    },
+    "maintenance_active": {
+        "en": "The bot is currently in maintenance mode. Please try again shortly.",
+        "ar": "البوت حالياً في وضع الصيانة المؤقتة. يرجى المحاولة بعد قليل."
+    },
+    "user_banned": {
+        "en": "Your account is currently suspended from using this bot.",
+        "ar": "تم إيقاف حسابك مؤقتاً من استخدام البوت."
+    },
+    "rate_limited": {
+        "en": "Too many requests. Please wait {seconds}s and try again.",
+        "ar": "طلبات كثيرة في وقت قصير. يرجى الانتظار {seconds} ثانية ثم المحاولة."
+    },
+    "ai_quota_exceeded": {
+        "en": "Daily AI quota reached ({used}/{limit}). Try again tomorrow or ask an admin for VIP access.",
+        "ar": "تم بلوغ الحد اليومي لطلبات الذكاء الاصطناعي ({used}/{limit}). حاول غداً أو تواصل مع الإدارة للترقية."
+    },
+    "bank_empty": {
+        "en": "No quizzes found in the quiz bank yet. Send a formatted MCQ or use /create to add one!",
+        "ar": "بنك الأسئلة فارغ حالياً. أرسل سؤالاً منسقاً أو استخدم /create لإضافة أول سؤال!"
+    },
+    "bank_header": {
+        "en": "📚 Quiz Bank — Page {page}/{total_pages} ({total} total)",
+        "ar": "📚 بنك الأسئلة — صفحة {page}/{total_pages} (الإجمالي: {total})"
+    },
+    "quiz_deleted": {
+        "en": "Quiz deleted from bank.",
+        "ar": "تم حذف السؤال من بنك الأسئلة."
+    },
+    "group_settings_title": {
+        "en": "⚙️ Group Settings for {title}",
+        "ar": "⚙️ إعدادات المجموعة: {title}"
+    },
+    "group_admin_only": {
+        "en": "Only group administrators can change group settings.",
+        "ar": "مشرفو المجموعة فقط يمكنهم تعديل هذه الإعدادات."
+    },
+    "poll_saved": {
+        "en": "Quiz poll saved to your bank! ID: {quiz_id}",
+        "ar": "تم حفظ الاستفتاء في بنك الأسئلة بنجاح! المعرّف: {quiz_id}"
+    },
+    "parse_report_partial": {
+        "en": "Imported {valid} quiz(zes). Skipped {skipped} block(s) due to invalid format or missing answer.",
+        "ar": "تم استيراد {valid} سؤالاً بنجاح. تم تخطي {skipped} فقرة بسبب تنسيق غير صالح أو غياب الإجابة."
+    },
+    "exam_setup_title": {
+        "en": "🎯 Interactive Exam Setup\nChoose the number of questions or source below:",
+        "ar": "🎯 إعداد الاختبار التفاعلي\nاختر عدد الأسئلة أو المصدر أدناه للبدء:"
+    },
+    "exam_review_header": {
+        "en": "📝 Review of Missed Questions:",
+        "ar": "📝 مراجعة الأسئلة التي أخطأت فيها:"
+    },
+    "webhook_synced": {
+        "en": "Webhook synchronized successfully: {url}",
+        "ar": "تمت مزامنة الويبهوك بنجاح: {url}"
     }
 }
 

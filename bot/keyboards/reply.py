@@ -22,8 +22,9 @@ def build_reply_main_menu(lang: str = "ar") -> ReplyKeyboardMarkup:
         return ReplyKeyboardMarkup(
             [
                 [KeyboardButton("✍️ إنشاء سؤال جديد"), KeyboardButton("🎯 بدء اختبار تفاعلي")],
-                [KeyboardButton("🤖 الذكاء الاصطناعي"), KeyboardButton("🎓 بطاقة إنجازاتي")],
-                [KeyboardButton("⚙️ الإعدادات"), KeyboardButton("📋 نموذج التنسيق")],
+                [KeyboardButton("📚 بنك الأسئلة"), KeyboardButton("🤖 الذكاء الاصطناعي")],
+                [KeyboardButton("🎓 بطاقة إنجازاتي"), KeyboardButton("⚙️ الإعدادات")],
+                [KeyboardButton("📋 نموذج التنسيق")],
             ],
             resize_keyboard=True,
             one_time_keyboard=False,
@@ -31,8 +32,9 @@ def build_reply_main_menu(lang: str = "ar") -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         [
             [KeyboardButton("✍️ Create Question"), KeyboardButton("🎯 Start Exam")],
-            [KeyboardButton("🤖 AI Generator"), KeyboardButton("🎓 My Report Card")],
-            [KeyboardButton("⚙️ Settings"), KeyboardButton("📋 Copyable Template")],
+            [KeyboardButton("📚 Quiz Bank"), KeyboardButton("🤖 AI Generator")],
+            [KeyboardButton("🎓 My Report Card"), KeyboardButton("⚙️ Settings")],
+            [KeyboardButton("📋 Copyable Template")],
         ],
         resize_keyboard=True,
         one_time_keyboard=False,

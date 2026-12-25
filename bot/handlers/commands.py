@@ -16,7 +16,11 @@ try:
 except ImportError:
     telegram = None
     class _Mock:
-        pass
+        DEFAULT_TYPE = object
+        PRIVATE = "private"
+        GROUP = "group"
+        SUPERGROUP = "supergroup"
+        CHANNEL = "channel"
     Message = _Mock
     Update = _Mock
     ChatType = _Mock
@@ -25,6 +29,7 @@ except ImportError:
 from bot.config import (
     AI_DEFAULT_COUNT,
     AI_OFFLINE_FALLBACK,
+    BOT_MODE,
     DEFAULT_DELETE_SOURCE,
     OPENAI_MODEL,
     PRESERVE_TARGET_ORDER,
@@ -38,13 +43,19 @@ from bot.constants import (
     AI_TOOL_CATALOG,
     FREE_MODEL_CATALOG,
 )
+from bot.core.formatting import esc, safe_reply
+from bot.core.middleware import enforce_guards, is_admin
 from bot.database import (
     DB,
+    check_and_consume_ai_quota,
     fetch_leaderboard,
     fetch_quiz,
+    fetch_random_quizzes,
     fetch_user_exam_stats,
     fetch_user_quizzes,
+    get_bot_config,
     get_user_settings,
+    list_categories,
     resolve_user_lang,
     search_quizzes,
     update_user_settings,
@@ -57,6 +68,7 @@ from bot.keyboards.inline import (
     build_delivery_keyboard,
     build_difficulty_keyboard,
     build_exam_question_keyboard,
+    build_exam_setup_keyboard,
     build_export_keyboard,
     build_free_models_keyboard,
     build_fun_keyboard,
@@ -68,17 +80,17 @@ from bot.keyboards.inline import (
     build_tools_keyboard,
     build_wizard_cancel_keyboard,
 )
-from bot.services.wizard_service import start_wizard
+from bot.services.wizard_service import start_wizard_async
 from bot.services.ai_service import (
     ai_backend_temporarily_disabled,
     ai_service_available,
-    generate_ai_tool_text,
-    generate_quizzes_with_ai,
+    generate_ai_tool_with_meta,
+    generate_quizzes_with_meta,
     normalize_runtime_provider,
 )
 from bot.services.exam_service import (
-    finish_exam,
-    start_exam,
+    generate_progress_bar,
+    start_exam_async,
 )
 from bot.services.exporter import create_export_file
 from bot.services.offline_ai import (
@@ -119,6 +131,7 @@ from bot.utils.queue_manager import (
     enqueue_quiz_items,
     resolve_target_chat,
     send_queues,
+    sender_tasks,
 )
 
 logger = logging.getLogger(__name__)
@@ -253,10 +266,10 @@ async def show_settings(message: Message, user_id: int, lang: str) -> None:
 
 
 async def show_stats(message: Message, user_id: int, lang: str) -> None:
-    conn = await DB.conn()
+    be = await DB.backend()
     settings = await get_user_settings(user_id)
-    user_row = await (await conn.execute("SELECT sent FROM user_stats WHERE user_id=?", (user_id,))).fetchone()
-    total_row = await (await conn.execute("SELECT COALESCE(SUM(sent), 0) AS sent FROM target_stats")).fetchone()
+    user_row = await be.fetchone("SELECT sent FROM user_stats WHERE user_id=?", (user_id,))
+    total_row = await be.fetchone("SELECT COALESCE(SUM(sent), 0) AS sent FROM target_stats")
     text = get_text(
         "stats",
         lang,
@@ -273,6 +286,8 @@ async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         return
     user = update.effective_user
     lang = await resolve_user_lang(user.id, getattr(user, "language_code", None), extract_message_text(message)) if user else "en"
+    if not await enforce_guards(update, context, lang=lang):
+        return
     payload = context.args[0] if context.args else ""
     if payload.startswith("quiz_"):
         quiz_id = payload.split("_", 1)[1]
@@ -578,7 +593,7 @@ async def delivery_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         await send_text_reply(message, get_text("usage_delivery", lang))
         return
     await update_user_settings(user.id, delivery_mode=raw)
-    await send_text_reply(message, get_text("delivery_set", lang, delivery=humanize_delivery_mode(raw, lang)))
+    await send_text_reply(message, get_text("delivery_set", lang, mode=humanize_delivery_mode(raw, lang)))
 
 
 async def examples_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -638,14 +653,23 @@ async def health_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     lang = await resolve_user_lang(user.id, user.language_code, extract_message_text(message))
     settings = await get_user_settings(user.id)
     total_queued = sum(q.qsize() for q in send_queues.values())
+    active_senders = sum(len([t for t in tasks if not t.done()]) for tasks in sender_tasks.values())
+    memory_mb = "N/A"
+    with contextlib.suppress(Exception):
+        import psutil
+        memory_mb = f"{psutil.Process().memory_info().rss / (1024 * 1024):.1f}"
     text = get_text(
         "health",
         lang,
-        queue_size=total_queued,
+        mode=BOT_MODE,
+        db_backend=DB.backend_name(),
+        db_persistent=humanize_toggle(DB.is_persistent(), lang),
+        memory_mb=memory_mb,
+        active_targets=len(send_queues),
+        active_senders=active_senders,
+        pending_items=total_queued,
         ai_available=humanize_toggle(ai_service_available(settings) or AI_OFFLINE_FALLBACK, lang),
         web_preview=humanize_toggle(bool(PUBLIC_BASE_URL), lang),
-        target_count=len(send_queues),
-        active_senders=sum(len([t for t in tasks if not t.done()]) for tasks in send_queues.values()),
     )
     await send_text_reply(message, text)
 
@@ -660,9 +684,12 @@ async def run_ai_flow(
     payload: str,
     explicit_target: Optional[Target] = None,
 ) -> None:
-    settings = await get_user_settings(owner_user_id) if owner_user_id else UserSettings(
-        None, "", DEFAULT_DELETE_SOURCE, True, OPENAI_MODEL, "auto", AI_DEFAULT_COUNT, "auto", "", "rich", "both", True, QUIZ_CONFIRMATION_MESSAGE, "quiz", False, 6, "mixed"
-    )
+    global_ai = (await get_bot_config("global_ai_enabled", "true") or "true").strip().lower() in {"1", "true", "yes", "on"}
+    if not global_ai and not is_admin(owner_user_id):
+        await send_text_reply(message, get_text("ai_disabled_global", lang))
+        return
+
+    settings = await get_user_settings(owner_user_id) if owner_user_id else UserSettings()
     if owner_user_id and not settings.ai_enabled:
         await send_text_reply(message, get_text("ai_disabled_user", lang))
         return
@@ -670,6 +697,11 @@ async def run_ai_flow(
     count, clean_payload = parse_ai_count_and_payload(payload, settings.ai_count)
     if not clean_payload:
         await send_text_reply(message, get_text("ai_usage_topic" if mode == "topic" else "ai_usage_text", lang))
+        return
+
+    allowed, used, limit = await check_and_consume_ai_quota(owner_user_id, is_admin_or_vip=is_admin(owner_user_id))
+    if not allowed:
+        await send_text_reply(message, get_text("ai_quota_exceeded", lang, used=used, limit=limit))
         return
 
     status_message = None
@@ -681,10 +713,12 @@ async def run_ai_flow(
 
     try:
         if remote_ai_ready:
-            quizzes = await generate_quizzes_with_ai(mode, clean_payload, lang, count, settings.ai_model, settings.ai_specialty, settings=settings)
-            used_offline = used_offline or bool(getattr(generate_quizzes_with_ai, "last_used_fallback", False))
+            gen_res = await generate_quizzes_with_meta(mode, clean_payload, lang, count, settings.ai_model, settings.ai_specialty, settings=settings)
+            quizzes = gen_res.quizzes
+            used_offline = gen_res.used_fallback
         elif AI_OFFLINE_FALLBACK:
             quizzes = local_quiz_pack(clean_payload, lang, count, mode)
+            used_offline = True
         else:
             raise RuntimeError("AI is unavailable")
         target = explicit_target or settings.default_target or message.chat.id
@@ -731,25 +765,26 @@ async def run_ai_flow(
                     source_message_id=message.message_id,
                     delete_source=should_delete_source_message(settings.delete_source, message.chat.type, message.chat.id),
                 )
-                fallback_text = get_text("ai_done", lang, count=queued)
-                fallback_text = f"{fallback_text}\n{get_text('ai_fallback_used', lang)}"
+                fallback_text = f"{get_text('ai_done', lang, count=queued)}\n{get_text('ai_fallback_used', lang)}"
                 if status_message:
                     with contextlib.suppress(Exception):
                         await status_message.edit_text(fallback_text)
                 else:
                     await send_text_reply(message, fallback_text)
-            except Exception:
+            except Exception as inner_exc:
+                err_txt = get_text("ai_error", lang, reason=str(inner_exc)[:180])
                 if status_message:
                     with contextlib.suppress(Exception):
-                        await status_message.edit_text(get_text("ai_error", lang))
+                        await status_message.edit_text(err_txt)
                 else:
-                    await send_text_reply(message, get_text("ai_error", lang))
+                    await send_text_reply(message, err_txt)
         else:
+            err_txt = get_text("ai_error", lang, reason=str(exc)[:180])
             if status_message:
                 with contextlib.suppress(Exception):
-                    await status_message.edit_text(get_text("ai_error", lang))
+                    await status_message.edit_text(err_txt)
             else:
-                await send_text_reply(message, get_text("ai_error", lang))
+                await send_text_reply(message, err_txt)
 
 
 async def ai_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -787,10 +822,15 @@ async def study_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if not raw:
         await send_text_reply(message, build_study_text(lang), reply_markup=build_study_keyboard(lang, settings))
         return
-    await run_ai_tool_flow(message=message, user_id=user.id, lang=lang, tool="studypack", payload=raw)
+    await run_ai_tool_flow(message=message, user_id=user.id, lang=lang, tool="studypack", payload=raw, context=context)
 
 
-async def run_ai_tool_flow(*, message: Message, user_id: int, lang: str, tool: str, payload: str) -> None:
+async def run_ai_tool_flow(*, message: Message, user_id: int, lang: str, tool: str, payload: str, context: ContextTypes.DEFAULT_TYPE = None) -> None:
+    global_ai = (await get_bot_config("global_ai_enabled", "true") or "true").strip().lower() in {"1", "true", "yes", "on"}
+    if not global_ai and not is_admin(user_id):
+        await send_text_reply(message, get_text("ai_disabled_global", lang))
+        return
+
     settings = await get_user_settings(user_id)
     if not settings.ai_enabled and not AI_OFFLINE_FALLBACK:
         await send_text_reply(message, get_text("ai_disabled_user", lang))
@@ -798,7 +838,12 @@ async def run_ai_tool_flow(*, message: Message, user_id: int, lang: str, tool: s
 
     selected_tool = normalize_ai_tool(tool)
     if selected_tool == "quiz":
-        await run_ai_flow(message=message, context=None, owner_user_id=user_id, lang=lang, mode="quizify", payload=payload)  # type: ignore[arg-type]
+        await run_ai_flow(message=message, context=context, owner_user_id=user_id, lang=lang, mode="quizify", payload=payload)
+        return
+
+    allowed, used, limit = await check_and_consume_ai_quota(user_id, is_admin_or_vip=is_admin(user_id))
+    if not allowed:
+        await send_text_reply(message, get_text("ai_quota_exceeded", lang, used=used, limit=limit))
         return
 
     remote_ready = ai_service_available(settings)
@@ -810,44 +855,45 @@ async def run_ai_tool_flow(*, message: Message, user_id: int, lang: str, tool: s
 
     try:
         if remote_ready:
-            text = await generate_ai_tool_text(selected_tool, payload, lang, settings.ai_model, settings.ai_specialty, settings=settings)
-            used_offline = used_offline or bool(getattr(generate_ai_tool_text, "last_used_fallback", False))
+            tool_res = await generate_ai_tool_with_meta(selected_tool, payload, lang, settings.ai_model, settings.ai_specialty, settings=settings)
+            text = tool_res.text
+            used_offline = tool_res.used_fallback
         elif AI_OFFLINE_FALLBACK:
             text = local_ai_tool_text(selected_tool, payload, lang)
+            used_offline = True
         else:
             raise RuntimeError("AI is unavailable")
 
         if not text:
             raise ValueError("Tool returned empty text")
 
-        out_text = f"🛠 *{humanize_ai_tool(selected_tool, lang)}*:\n\n{text}"
+        out_text = f"🛠 <b>{esc(humanize_ai_tool(selected_tool, lang))}</b>:\n\n{esc(text)}"
         if used_offline:
-            out_text = f"{out_text}\n\n_{get_text('ai_fallback_used', lang)}_"
+            out_text = f"{out_text}\n\n<i>{esc(get_text('ai_fallback_used', lang))}</i>"
 
         if status_message:
             with contextlib.suppress(Exception):
-                await status_message.edit_text(out_text, parse_mode="Markdown")
-        else:
-            await send_text_reply(message, out_text, parse_mode="Markdown")
+                await status_message.delete()
+        await safe_reply(message, out_text, parse_mode="HTML")
     except Exception as exc:
         logger.exception("AI tool flow failed: %s", exc)
         if AI_OFFLINE_FALLBACK:
             try:
                 fallback_text = local_ai_tool_text(selected_tool, payload, lang)
-                out_text = f"🛠 *{humanize_ai_tool(selected_tool, lang)}*:\n\n{fallback_text}\n\n_{get_text('ai_fallback_used', lang)}_"
+                out_text = f"🛠 <b>{esc(humanize_ai_tool(selected_tool, lang))}</b>:\n\n{esc(fallback_text)}\n\n<i>{esc(get_text('ai_fallback_used', lang))}</i>"
                 if status_message:
                     with contextlib.suppress(Exception):
-                        await status_message.edit_text(out_text, parse_mode="Markdown")
-                else:
-                    await send_text_reply(message, out_text, parse_mode="Markdown")
+                        await status_message.delete()
+                await safe_reply(message, out_text, parse_mode="HTML")
                 return
             except Exception:
                 pass
+        err_txt = get_text("tool_error", lang, reason=str(exc)[:180])
         if status_message:
             with contextlib.suppress(Exception):
-                await status_message.edit_text(get_text("tool_error", lang))
+                await status_message.edit_text(err_txt)
         else:
-            await send_text_reply(message, get_text("tool_error", lang))
+            await send_text_reply(message, err_txt)
 
 
 async def tools_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -902,7 +948,7 @@ async def ask_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         payload = " ".join(args).strip()
 
     lang = await resolve_user_lang(user.id, user.language_code, payload)
-    await run_ai_tool_flow(message=message, user_id=user.id, lang=lang, tool=tool, payload=payload)
+    await run_ai_tool_flow(message=message, user_id=user.id, lang=lang, tool=tool, payload=payload, context=context)
 
 
 async def funmode_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -917,7 +963,7 @@ async def funmode_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
     val = raw == "on"
     await update_user_settings(user.id, fun_breaks=val)
-    await send_text_reply(message, get_text("funmode_set", lang, status=humanize_toggle(val, lang)))
+    await send_text_reply(message, get_text("funmode_set", lang, state=humanize_toggle(val, lang)))
 
 
 async def funrate_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -932,7 +978,7 @@ async def funrate_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
     rate = max(1, min(30, int(raw)))
     await update_user_settings(user.id, fun_interval=rate)
-    await send_text_reply(message, get_text("funrate_set", lang, rate=rate))
+    await send_text_reply(message, get_text("funrate_set", lang, count=rate))
 
 
 async def funstyle_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -956,11 +1002,10 @@ async def export_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if not message or not user:
         return
     lang = await resolve_user_lang(user.id, user.language_code, extract_message_text(message))
-    
-    # Check if a format arg was given directly: e.g. /export csv
+
     fmt_arg = context.args[0].lower() if context.args else ""
-    if fmt_arg in {"json", "csv", "gift", "text", "txt", "moodle", "anki"}:
-        quizzes = await fetch_user_quizzes(user.id, limit=200)
+    if fmt_arg in {"json", "csv", "gift", "text", "txt", "moodle", "anki", "anki_tsv", "tsv", "html"}:
+        quizzes = await fetch_user_quizzes(None if is_admin(user.id) else user.id, limit=500)
         if not quizzes:
             await send_text_reply(message, get_text("export_empty", lang))
             return
@@ -975,8 +1020,55 @@ async def export_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     await send_text_reply(message, get_text("export_help", lang), reply_markup=build_export_keyboard(lang), parse_mode="Markdown")
 
 
+async def launch_exam_for_user(
+    *,
+    target_msg: Message,
+    user_id: int,
+    chat_id: int,
+    lang: str,
+    source: str = "auto",
+    count: int = 10,
+    category: str = "",
+) -> bool:
+    """Helper to fetch quizzes, persist exam session, and display Q1."""
+    count = max(1, min(30, int(count)))
+    if source == "mine":
+        quizzes = await fetch_random_quizzes(limit=count, user_id=user_id, category=category)
+    elif source == "all":
+        quizzes = await fetch_random_quizzes(limit=count, user_id=None, category=category)
+    else:
+        quizzes = await fetch_random_quizzes(limit=count, user_id=user_id, category=category)
+        if not quizzes:
+            quizzes = await fetch_random_quizzes(limit=count, user_id=None, category=category)
+
+    if not quizzes:
+        await safe_reply(target_msg, get_text("export_empty", lang))
+        return False
+
+    settings = await get_user_settings(user_id)
+    session = await start_exam_async(
+        user_id,
+        chat_id,
+        quizzes,
+        lang=lang,
+        category=category,
+        instant_explain=settings.exam_instant_explain,
+        shuffle=True,
+    )
+    if not session:
+        return False
+
+    intro = get_text("exam_intro", lang, count=len(session.quizzes))
+    q0 = session.quizzes[0]
+    keyboard = build_exam_question_keyboard(q0["options"], 0, len(session.quizzes), lang)
+    bar = generate_progress_bar([], len(session.quizzes))
+    q_header = f"🎯 <b>السؤال 1 من {len(session.quizzes)}</b> [{bar}]" if lang == "ar" else f"🎯 <b>Question 1 of {len(session.quizzes)}</b> [{bar}]"
+    await safe_reply(target_msg, f"{esc(intro)}\n\n{q_header}\n───────────────────────\n\n{esc(q0['question'])}", reply_markup=keyboard, parse_mode="HTML")
+    return True
+
+
 async def exam_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /exam or /test to launch interactive testing."""
+    """Handle /exam [count] to show setup menu or launch an interactive test."""
     message = update.effective_message
     user = update.effective_user
     chat = update.effective_chat
@@ -984,28 +1076,24 @@ async def exam_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return
     lang = await resolve_user_lang(user.id, user.language_code, extract_message_text(message))
 
-    # Fetch recent quizzes
-    quizzes = await fetch_user_quizzes(user.id, limit=20)
-    if not quizzes:
-        # Fallback to general recent quizzes
-        quizzes = await fetch_user_quizzes(None, limit=10)
-    
-    if not quizzes:
-        await send_text_reply(message, get_text("export_empty", lang))
+    if context.args and context.args[0].isdigit():
+        await launch_exam_for_user(
+            target_msg=message,
+            user_id=user.id,
+            chat_id=chat.id,
+            lang=lang,
+            source="auto",
+            count=int(context.args[0]),
+        )
         return
 
-    # Take up to 10 questions for exam
-    exam_subset = quizzes[:10]
-    session = start_exam(user.id, chat.id, exam_subset, lang)
-    if not session:
-        return
-
-    intro = get_text("exam_intro", lang, count=len(exam_subset))
-    q0 = session.quizzes[0]
-    keyboard = build_exam_question_keyboard(q0["options"], 0, len(exam_subset), lang)
-    
-    q_text = f"🎯 *السؤال 1 من {len(exam_subset)}:*\n\n{q0['question']}" if lang == "ar" else f"🎯 *Question 1 of {len(exam_subset)}:*\n\n{q0['question']}"
-    await send_text_reply(message, f"{intro}\n\n{q_text}", reply_markup=keyboard, parse_mode="Markdown")
+    categories = await list_categories(limit=6)
+    await safe_reply(
+        message,
+        f"<b>{esc(get_text('exam_setup_title', lang))}</b>",
+        reply_markup=build_exam_setup_keyboard(lang, categories),
+        parse_mode="HTML",
+    )
 
 
 async def format_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1017,8 +1105,9 @@ async def format_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     lang = await resolve_user_lang(user.id if user else 0, getattr(user, "language_code", None), "")
     if lang == "ar":
         text = (
-            "📋 *نموذج كتابة وتنسيق الأسئلة (جاهز للنسخ والتعديل):*\n\n"
-            "```text\n"
+            "📋 <b>نموذج كتابة وتنسيق الأسئلة (جاهز للنسخ والتعديل):</b>\n\n"
+            "<pre>"
+            "التصنيف: جغرافيا\n"
             "س1: ما هي عاصمة المملكة العربية السعودية؟\n"
             "أ) الرياض\n"
             "ب) جدة\n"
@@ -1028,17 +1117,18 @@ async def format_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             "الشرح: الرياض هي العاصمة الرسمية وأكبر مدن المملكة.\n\n"
             "س2: تشرق الشمس من الشرق دائماً.\n"
             "الإجابة: صح\n"
-            "الشرح: دوران الأرض حول محورها من الغرب إلى الشرق.\n"
-            "```\n\n"
-            "💡 *نصائح ذكية للمجموعات والامتحانات:*\n"
-            "• يمكنك إرسال أكثر من سؤال في رسالة واحدة وسينشرها البوت تباعاً.\n"
-            "• يمكنك وضع إيموجي ✅ بجوار الخيار الصحيح بدلاً من كتابة سطر الإجابة.\n"
-            "• يدعم البوت أيضاً الترقيم الإنجليزي (A, B, C, D) أو (1, 2, 3, 4) أو النقط (- •)."
+            "الشرح: دوران الأرض حول محورها من الغرب إلى الشرق."
+            "</pre>\n\n"
+            "💡 <b>نصائح ذكية:</b>\n"
+            "• يدعم الترقيم العربي (أ، ب، ج، د) أو (أ، ب، ت، ث) والإنجليزي (A-D) والأرقام.\n"
+            "• يمكنك وضع علامة ✅ بجوار الخيار الصحيح بدلاً من سطر الإجابة.\n"
+            "• يمكنك رفع ملفات: <code>.txt</code> <code>.md</code> <code>.csv</code> <code>.json</code> <code>.gift</code> <code>.docx</code>."
         )
     else:
         text = (
-            "📋 *Copyable MCQ Format Template:*\n\n"
-            "```text\n"
+            "📋 <b>Copyable MCQ Format Template:</b>\n\n"
+            "<pre>"
+            "Category: Geography\n"
             "Q1: What is the capital of France?\n"
             "A) Berlin\n"
             "B) Madrid\n"
@@ -1048,14 +1138,13 @@ async def format_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             "Explanation: Paris is the capital and largest city of France.\n\n"
             "Q2: Water boils at 100 degrees Celsius.\n"
             "Answer: True\n"
-            "Explanation: Under standard atmospheric pressure.\n"
-            "```\n\n"
-            "💡 *Smart tips:*\n"
-            "• You can send multiple questions in a single message.\n"
-            "• You can put a checkmark ✅ next to the correct choice.\n"
-            "• Numbers, letters, or bullet points are all recognized."
+            "Explanation: Under standard atmospheric pressure."
+            "</pre>\n\n"
+            "💡 <b>Smart tips:</b>\n"
+            "• Send multiple questions in one message or put ✅ next to the right answer.\n"
+            "• Upload files in <code>.txt</code>, <code>.md</code>, <code>.csv</code>, <code>.json</code>, <code>.gift</code>, or <code>.docx</code> format."
         )
-    await send_text_reply(message, text, parse_mode="Markdown")
+    await safe_reply(message, text, parse_mode="HTML")
 
 
 async def leaderboard_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1066,29 +1155,35 @@ async def leaderboard_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
     if not message or not chat:
         return
     lang = await resolve_user_lang(user.id if user else 0, getattr(user, "language_code", None), "")
-    
+
     chat_filter = chat.id if chat.type in {ChatType.GROUP, ChatType.SUPERGROUP} else None
     rows = await fetch_leaderboard(chat_filter, limit=10)
-    
+
     if not rows:
-        empty_text = "🏆 *لوحة الشرف:*\n\nلا توجد نتائج مسجلة حتى الآن. ابدأ اختباراً الآن عبر /exam لتكون أول المتصدرين!" if lang == "ar" else "🏆 *Leaderboard:*\n\nNo exam results yet. Take an exam with /exam to be first!"
-        await send_text_reply(message, empty_text, parse_mode="Markdown")
+        empty_text = (
+            "🏆 <b>لوحة الشرف:</b>\n\nلا توجد نتائج مسجلة حتى الآن. ابدأ اختباراً الآن عبر /exam لتكون أول المتصدرين!"
+            if lang == "ar"
+            else "🏆 <b>Leaderboard:</b>\n\nNo exam results yet. Take an exam with /exam to be first!"
+        )
+        await safe_reply(message, empty_text, parse_mode="HTML")
         return
 
     medals = ["🥇", "🥈", "🥉"] + ["🎖"] * 7
-    title = "🏆 *لوحة الشرف لأعلى النتائج:*" if lang == "ar" else "🏆 *Top Performers Leaderboard:*"
+    title = "🏆 <b>لوحة الشرف لأعلى النتائج:</b>" if lang == "ar" else "🏆 <b>Top Performers Leaderboard:</b>"
     lines = [title, ""]
     for idx, r in enumerate(rows):
         medal = medals[idx] if idx < len(medals) else "•"
-        uname = r.get("user_name", "Anonymous")
+        uname = esc(r.get("user_name", "Anonymous"))
         pct = r.get("percentage", 0)
         score = r.get("score", 0)
         total = r.get("total", 0)
         dur = r.get("duration", 0)
-        dur_str = f"{dur}ث" if lang == "ar" else f"{dur}s"
-        lines.append(f"{medal} *{idx + 1}. {uname}* — {pct}% ({score}/{total}) في {dur_str}")
+        if lang == "ar":
+            lines.append(f"{medal} <b>{idx + 1}. {uname}</b> — {pct}% ({score}/{total}) في {dur}ث")
+        else:
+            lines.append(f"{medal} <b>{idx + 1}. {uname}</b> — {pct}% ({score}/{total}) in {dur}s")
 
-    await send_text_reply(message, "\n".join(lines), parse_mode="Markdown")
+    await safe_reply(message, "\n".join(lines), parse_mode="HTML")
 
 
 async def difficulty_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1127,33 +1222,33 @@ async def difficulty_handler(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 
 async def create_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Start interactive step-by-step Question Creation Wizard."""
+    """Start interactive step-by-step Question Creation Wizard (persisted)."""
     message = update.effective_message
     user = update.effective_user
     chat = update.effective_chat
     if not message or not user or not chat:
         return
     lang = await resolve_user_lang(user.id, getattr(user, "language_code", None), "")
-    start_wizard(user.id, chat.id, lang)
+    await start_wizard_async(user.id, chat.id, lang)
     if lang == "ar":
         prompt = (
-            "✍️ *مساعد إنشاء الأسئلة التفاعلي (الخطوة 1 من 3)*\n"
+            "✍️ <b>مساعد إنشاء الأسئلة التفاعلي (الخطوة 1 من 3)</b>\n"
             "───────────────────────\n"
-            "أهلاً بك! يرجى إرسال *نص السؤال* الآن:\n\n"
-            "💡 *مثال:* ما هي عاصمة سلطنة عُمان؟"
+            "أهلاً بك! يرجى إرسال <b>نص السؤال</b> الآن:\n\n"
+            "💡 <i>مثال:</i> ما هي عاصمة سلطنة عُمان؟"
         )
     else:
         prompt = (
-            "✍️ *Interactive Question Wizard (Step 1 of 3)*\n"
+            "✍️ <b>Interactive Question Wizard (Step 1 of 3)</b>\n"
             "───────────────────────\n"
-            "Welcome! Please send the *question text* now:\n\n"
-            "💡 *Example:* What is the capital of Oman?"
+            "Welcome! Please send the <b>question text</b> now:\n\n"
+            "💡 <i>Example:</i> What is the capital of Oman?"
         )
-    await send_text_reply(message, prompt, reply_markup=build_wizard_cancel_keyboard(lang), parse_mode="Markdown")
+    await safe_reply(message, prompt, reply_markup=build_wizard_cancel_keyboard(lang), parse_mode="HTML")
 
 
 async def search_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Search stored quizzes by keyword (/search <query>)."""
+    """Search stored quizzes by keyword (/search <query>) with safe HTML output."""
     message = update.effective_message
     user = update.effective_user
     if not message:
@@ -1162,46 +1257,45 @@ async def search_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     query_text = " ".join(context.args).strip()
     if not query_text:
         prompt = (
-            "🔍 *البحث في بنك الأسئلة:*\n"
+            "🔍 <b>البحث في بنك الأسئلة:</b>\n"
             "───────────────────────\n"
             "يرجى إرسال كلمة البحث بعد الأمر، مثال:\n"
-            "• `/search عاصمة`\n"
-            "• `/بحث الأكسجين`\n"
-            "• `/search Newton`"
+            "• <code>/search عاصمة</code>\n"
+            "• <code>/search Newton</code>"
             if lang == "ar"
             else
-            "🔍 *Search Quiz Bank:*\n"
+            "🔍 <b>Search Quiz Bank:</b>\n"
             "───────────────────────\n"
             "Please provide a search term, e.g.:\n"
-            "• `/search capital`\n"
-            "• `/search oxygen`"
+            "• <code>/search capital</code>\n"
+            "• <code>/search oxygen</code>"
         )
-        await send_text_reply(message, prompt, parse_mode="Markdown")
+        await safe_reply(message, prompt, parse_mode="HTML")
         return
 
     results = await search_quizzes(query_text, limit=5)
     if not results:
         not_found = (
-            f"🔍 لم يتم العثور على أي أسئلة مطابقة لـ: *{query_text}*"
+            f"🔍 لم يتم العثور على أي أسئلة مطابقة لـ: <b>{esc(query_text)}</b>"
             if lang == "ar"
-            else f"🔍 No questions found matching: *{query_text}*"
+            else f"🔍 No questions found matching: <b>{esc(query_text)}</b>"
         )
-        await send_text_reply(message, not_found, parse_mode="Markdown")
+        await safe_reply(message, not_found, parse_mode="HTML")
         return
 
     title = (
-        f"🔍 *نتائج البحث عن:* `{query_text}` ({len(results)} نتائج)\n───────────────────────"
+        f"🔍 <b>نتائج البحث عن:</b> <code>{esc(query_text)}</code> ({len(results)})\n───────────────────────"
         if lang == "ar"
-        else f"🔍 *Search Results for:* `{query_text}` ({len(results)} found)\n───────────────────────"
+        else f"🔍 <b>Search Results for:</b> <code>{esc(query_text)}</code> ({len(results)})\n───────────────────────"
     )
     lines = [title]
     for idx, q in enumerate(results, start=1):
         opts_str = " | ".join(str(o) for o in q["options"][:4])
-        lines.append(f"\n*{idx}. {q['question']}*\n   🔹 {opts_str}")
+        lines.append(f"\n<b>{idx}. {esc(q['question'])}</b>\n   🔹 {esc(opts_str)}")
         if q.get("explanation"):
-            lines.append(f"   💡 *الشرح:* {q['explanation'][:90]}...")
+            lines.append(f"   💡 <b>{'الشرح' if lang == 'ar' else 'Explanation'}:</b> {esc(q['explanation'][:90])}")
 
-    await send_text_reply(message, "\n".join(lines), parse_mode="Markdown")
+    await safe_reply(message, "\n".join(lines), parse_mode="HTML")
 
 
 async def mystats_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1213,47 +1307,46 @@ async def mystats_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     lang = await resolve_user_lang(user.id, getattr(user, "language_code", None), "")
     stats = await fetch_user_exam_stats(user.id)
 
-    name = user.full_name or getattr(user, "username", "البطل")
+    name = esc(user.full_name or getattr(user, "username", "البطل"))
     total_exams = stats["total_exams"]
     avg = stats["avg_score"]
     best = stats["best_score"]
     best_time = stats["best_time"]
     correct = stats["total_correct"]
     total_q = stats["total_questions"]
-    rank = stats["rank"]
+    rank = esc(stats["rank"])
 
-    # Progress bar of 10 blocks
     filled = round(avg / 10)
     bar = "🟩" * filled + "⬜️" * (10 - filled)
 
     if lang == "ar":
         text = (
-            f"🎓 *بطاقة إنجازاتي وسجل أدائي التعليمي:*\n"
+            f"🎓 <b>بطاقة إنجازاتي وسجل أدائي التعليمي:</b>\n"
             f"───────────────────────\n"
-            f"👤 *المتدرب:* {name}\n"
-            f"🎖 *الرتبة التعليمية:* {rank}\n\n"
-            f"📊 *إحصائيات الاختبارات التفاعلية:*\n"
-            f"• 📝 عدد الاختبارات المكتملة: *{total_exams}*\n"
-            f"• 🎯 معدل الدقة العام: *{avg}%*\n"
-            f"• 🌟 أعلى نسبة محققة: *{best}%*\n"
-            f"• ⏱ أسرع إنجاز: *{best_time}* ثانية\n"
-            f"• 🎯 الأسئلة الصحيحة: *{correct}* من أصل *{total_q}*\n\n"
-            f"📈 *مؤشر الإتقان التراكمي:*\n"
-            f"[{bar}] *{avg}%*"
+            f"👤 <b>المتدرب:</b> {name}\n"
+            f"🎖 <b>الرتبة التعليمية:</b> {rank}\n\n"
+            f"📊 <b>إحصائيات الاختبارات التفاعلية:</b>\n"
+            f"• 📝 عدد الاختبارات المكتملة: <b>{total_exams}</b>\n"
+            f"• 🎯 معدل الدقة العام: <b>{avg}%</b>\n"
+            f"• 🌟 أعلى نسبة محققة: <b>{best}%</b>\n"
+            f"• ⏱ أسرع إنجاز: <b>{best_time}</b> ثانية\n"
+            f"• 🎯 الأسئلة الصحيحة: <b>{correct}</b> من أصل <b>{total_q}</b>\n\n"
+            f"📈 <b>مؤشر الإتقان التراكمي:</b>\n"
+            f"[{bar}] <b>{avg}%</b>"
         )
     else:
         text = (
-            f"🎓 *My Academic Performance Report:*\n"
+            f"🎓 <b>My Academic Performance Report:</b>\n"
             f"───────────────────────\n"
-            f"👤 *Student:* {name}\n"
-            f"🎖 *Rank:* {rank}\n\n"
-            f"📊 *Exam Statistics:*\n"
-            f"• 📝 Completed Exams: *{total_exams}*\n"
-            f"• 🎯 Average Accuracy: *{avg}%*\n"
-            f"• 🌟 Best Score: *{best}%*\n"
-            f"• ⏱ Fastest Completion: *{best_time}s*\n"
-            f"• 🎯 Total Correct: *{correct}* of *{total_q}*\n\n"
-            f"📈 *Mastery Indicator:*\n"
-            f"[{bar}] *{avg}%*"
+            f"👤 <b>Student:</b> {name}\n"
+            f"🎖 <b>Rank:</b> {rank}\n\n"
+            f"📊 <b>Exam Statistics:</b>\n"
+            f"• 📝 Completed Exams: <b>{total_exams}</b>\n"
+            f"• 🎯 Average Accuracy: <b>{avg}%</b>\n"
+            f"• 🌟 Best Score: <b>{best}%</b>\n"
+            f"• ⏱ Fastest Completion: <b>{best_time}s</b>\n"
+            f"• 🎯 Total Correct: <b>{correct}</b> of <b>{total_q}</b>\n\n"
+            f"📈 <b>Mastery Indicator:</b>\n"
+            f"[{bar}] <b>{avg}%</b>"
         )
-    await send_text_reply(message, text, reply_markup=build_main_keyboard(lang), parse_mode="Markdown")
+    await safe_reply(message, text, reply_markup=build_main_keyboard(lang), parse_mode="HTML")

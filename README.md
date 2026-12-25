@@ -1,8 +1,21 @@
-# 🤖 MCQ Bot 35 (v2.0)
+# 🤖 MCQ Bot 35 (v3.0 — Vercel 24/7 Serverless Edition)
 
-> **بوت تيليجرام المتكامل لإدارة، نشر، وتوليد أسئلة الاختيار من متعدد (MCQ)، مع أدوات دراسية مدعومة بالذكاء الاصطناعي ووضع دون اتصال.**
+> **بوت تيليجرام المتكامل لإدارة، نشر، وتوليد أسئلة الاختيار من متعدد (MCQ)، مع دعم التشغيل 24/7 على Vercel (FastAPI Webhook)، وقاعدة بيانات متعددة المحركات (PostgreSQL / Turso / SQLite)، ولوحة تحكم وإدارة شاملة في تيليجرام والويب.**
 >
-> *Comprehensive Telegram Bot for publishing, generating, and exporting MCQ quizzes with AI & offline study tools.*
+> 📖 **دليل النشر على Vercel بالعربية خطوة بخطوة:** [`VERCEL_DEPLOY_AR.md`](VERCEL_DEPLOY_AR.md)
+>
+> *Comprehensive Telegram MCQ Bot v3.0 — Serverless Webhook Ready, Multi-Backend Storage, Admin Console & AI Study Tools.*
+
+---
+
+## 🚀 أبرز ترقيات v3.0 الهندسية
+
+- **تشغيل Vercel 24/7 (Webhook + Fluid Compute)**: تطبيق **FastAPI** عبر `api/index.py` و `vercel.json` مع التحقق من `X-Telegram-Bot-Api-Secret-Token` ومنع تكرار التحديثات (`processed_updates`) ومهمة صيانة يومية (`/api/cron/maintenance`).
+- **قاعدة بيانات سحابية مرنة (`bot/storage/`)**: دعم **PostgreSQL (Neon/Supabase)** و **Turso (LibSQL HTTP)** و **SQLite (WAL + fallback تلقائي)** مع جلسات دائمة لا تضيع عند Cold Starts.
+- **إدارة وتحكم كامل (`/admin`)**: داخل تيليجرام (`/admin`, `/ban`, `/unban`, `/vip`, `/maintenance`, `/setquota`, `/broadcast`, `/webhookinfo`) ولوحة ويب آمنة عبر `/admin` محمية بـ `ADMIN_SECRET`.
+- **بنك الأسئلة والإعدادات المتقدمة**: أمر `/bank` لتصفح/تصفية/حذف/إعادة نشر الأسئلة، `/groupsettings` لإعدادات كل مجموعة، وبحث مضمن `@bot <query>`، والتقاط استفتاءات تيليجرام الأصلية.
+- **محلل ومستورد ومصدر متطور**: إصلاح ترقيم الخيارات العربية الأبجدي (`أ ب ج د`) والهجائي (`أ ب ت ث`)، دعم استيراد `.docx`, `.csv`, `.json`, `.gift`, `.md`, `.txt`، وتصدير **Anki TSV** و **HTML القابل للطباعة**.
+- **بوابة ويب تفاعلية شاملة**: `/`, `/exam`, `/quiz/{id}`, `/quiz/random`, `/leaderboard`, `/admin`, `/healthz`.
 
 ---
 

@@ -1,17 +1,18 @@
 """
-MCQ Bot 35 - Unified CLI & Management Tool
-Provides command-line actions for testing, diagnostics, database management, and local quiz export.
+MCQ Bot 35 - Unified CLI & Management Tool (v3.0)
+Provides command-line actions for polling, ASGI web server, webhook setup,
+DB migrations, diagnostics, stats, tests, and local quiz export.
 """
 
 import argparse
 import asyncio
+import json
 import os
+from pathlib import Path
 import sqlite3
 import sys
 import unittest
-from pathlib import Path
 
-# Add project root to sys.path
 ROOT_DIR = Path(__file__).resolve().parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
@@ -22,15 +23,69 @@ try:
 except ImportError:
     pass
 
-from bot.config import DB_PATH, OPENAI_MODEL
+from bot.config import (
+    ADMIN_SECRET,
+    ADMIN_USER_IDS,
+    BOT_MODE,
+    BOT_VERSION,
+    CRON_SECRET,
+    DB_PATH,
+    OPENAI_MODEL,
+    PORT,
+    resolve_public_base_url,
+    resolve_webhook_secret,
+)
+from bot.database import DB, init_db
 from bot.services.exporter import create_export_file
 
 
 def cmd_run(args: argparse.Namespace) -> None:
-    """Run the Telegram Bot application."""
-    print("🚀 Starting MCQ Bot 35...")
+    """Run the Telegram Bot application in polling mode."""
+    print(f"🚀 Starting MCQ Bot 35 v{BOT_VERSION} (polling mode)...")
     from bot.app import main
     main()
+
+
+def cmd_serve(args: argparse.Namespace) -> None:
+    """Run the FastAPI ASGI web portal & webhook server."""
+    print(f"🌐 Starting MCQ Bot 35 v{BOT_VERSION} FastAPI server on {args.host}:{args.port}...")
+    from bot.web.app import run_web
+    run_web(host=args.host, port=args.port)
+
+
+def cmd_migrate(args: argparse.Namespace) -> None:
+    """Run database schema initialization and idempotent migrations."""
+    async def _run() -> None:
+        await init_db()
+        print(f"✅ Database migrations applied (backend={DB.backend_name()}, persistent={DB.is_persistent()}).")
+        await DB.close()
+
+    asyncio.run(_run())
+
+
+def cmd_webhook(args: argparse.Namespace) -> None:
+    """Manage Telegram webhook (set, info, delete)."""
+    from bot.core.runtime import runtime
+
+    async def _run() -> None:
+        if args.action == "info":
+            res = await runtime.get_webhook_status(args.url or "")
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        elif args.action == "set":
+            base = resolve_public_base_url(args.url or "")
+            if not base:
+                print("❌ Error: Provide --url https://your-app.vercel.app or set PUBLIC_BASE_URL.")
+                sys.exit(1)
+            res = await runtime.register_webhook(base, drop_pending=args.drop_pending)
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        elif args.action == "delete":
+            app = await runtime.get_application()
+            ok = await app.bot.delete_webhook(drop_pending_updates=args.drop_pending)
+            print(f"✅ Webhook deleted: {ok}")
+        await runtime.shutdown()
+        await DB.close()
+
+    asyncio.run(_run())
 
 
 def cmd_test(args: argparse.Namespace) -> None:
@@ -44,11 +99,10 @@ def cmd_test(args: argparse.Namespace) -> None:
 
 
 def cmd_check(args: argparse.Namespace) -> None:
-    """Run system, environment, and connectivity diagnostics."""
-    print("🔍 MCQ Bot 35 System Health Diagnostics")
-    print("=" * 45)
+    """Run system, environment, database, security, and dependency diagnostics."""
+    print(f"🔍 MCQ Bot 35 v{BOT_VERSION} System Health Diagnostics")
+    print("=" * 50)
 
-    # 1. Environment variables
     token = os.getenv("TELEGRAM_BOT_TOKEN") or os.getenv("BOT_TOKEN")
     if token:
         masked = token[:6] + "..." + token[-4:] if len(token) > 10 else "***"
@@ -56,35 +110,47 @@ def cmd_check(args: argparse.Namespace) -> None:
     else:
         print("  [✗] TELEGRAM_BOT_TOKEN: NOT SET! Please add to .env file.")
 
-    # 2. Database check
-    db_file = Path(DB_PATH)
-    if db_file.exists():
-        size_kb = round(db_file.stat().st_size / 1024, 2)
-        print(f"  [✓] Database File: found '{DB_PATH}' ({size_kb} KB)")
-        try:
-            conn = sqlite3.connect(DB_PATH)
-            cur = conn.cursor()
-            cur.execute("SELECT name FROM sqlite_master WHERE type='table'")
-            tables = [row[0] for row in cur.fetchall()]
-            print(f"      Tables ({len(tables)}): {', '.join(tables)}")
-            conn.close()
-        except Exception as e:
-            print(f"  [!] Database Connection Warning: {e}")
-    else:
-        print(f"  [i] Database File: '{DB_PATH}' does not exist yet (will be created automatically on first run).")
+    print(f"  [i] BOT_MODE: {BOT_MODE}")
+    print(f"  [i] PUBLIC_BASE_URL: {resolve_public_base_url() or 'not set'}")
+    print(f"  [✓] DB Backend Selected: {DB.backend_name()} (persistent={DB.is_persistent()})")
+    print(f"  [{'✓' if ADMIN_USER_IDS else 'i'}] ADMIN_USER_IDS: {sorted(ADMIN_USER_IDS) if ADMIN_USER_IDS else 'not set'}")
+    print(f"  [{'✓' if ADMIN_SECRET else 'i'}] ADMIN_SECRET: {'configured' if ADMIN_SECRET else 'not set (web /admin disabled)'}")
+    print(f"  [{'✓' if CRON_SECRET else 'i'}] CRON_SECRET: {'configured' if CRON_SECRET else 'not set'}")
+    print(f"  [{'✓' if resolve_webhook_secret() else 'i'}] WEBHOOK_SECRET: {'configured/derived' if resolve_webhook_secret() else 'pending bot token'}")
 
-    # 3. AI Providers check
+    db_file = Path(DB_PATH)
+    if DB.backend_name() == "sqlite":
+        if db_file.exists():
+            size_kb = round(db_file.stat().st_size / 1024, 2)
+            print(f"  [✓] SQLite File: found '{DB_PATH}' ({size_kb} KB)")
+            try:
+                conn = sqlite3.connect(DB_PATH)
+                cur = conn.cursor()
+                cur.execute("SELECT name FROM sqlite_master WHERE type='table'")
+                tables = [row[0] for row in cur.fetchall()]
+                print(f"      Tables ({len(tables)}): {', '.join(tables)}")
+                conn.close()
+            except Exception as e:
+                print(f"  [!] Database Connection Warning: {e}")
+        else:
+            print(f"  [i] SQLite File: '{DB_PATH}' will be created on first run.")
+
     openai_key = os.getenv("OPENAI_API_KEY", "").strip()
     gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
-    print(f"  [{'✓' if openai_key else 'i'}] OpenAI API Key: {'Present' if openai_key else 'None (Offline fallback ready)'}")
-    print(f"  [{'✓' if gemini_key else 'i'}] Gemini API Key: {'Present' if gemini_key else 'None'}")
+    groq_key = os.getenv("GROQ_API_KEY", "").strip()
+    print(f"  [{'✓' if openai_key else 'i'}] OpenAI Key: {'Present' if openai_key else 'None'}")
+    print(f"  [{'✓' if gemini_key else 'i'}] Gemini Key: {'Present' if gemini_key else 'None'}")
+    print(f"  [{'✓' if groq_key else 'i'}] Groq Key: {'Present' if groq_key else 'None'}")
     print(f"  [✓] Default Model: {OPENAI_MODEL}")
 
-    # 4. Optional dependencies
     deps = [
         ("telegram", "python-telegram-bot"),
+        ("fastapi", "FastAPI"),
+        ("uvicorn", "uvicorn"),
+        ("httpx", "httpx"),
         ("aiosqlite", "aiosqlite"),
-        ("flask", "Flask"),
+        ("psycopg", "psycopg (PostgreSQL optional)"),
+        ("openai", "openai (optional)"),
         ("psutil", "psutil (optional)"),
         ("langdetect", "langdetect (optional)"),
     ]
@@ -94,135 +160,101 @@ def cmd_check(args: argparse.Namespace) -> None:
             __import__(mod_name)
             print(f"  [✓] {pkg_name}: installed")
         except ImportError:
-            print(f"  [-] {pkg_name}: not installed (run 'pip install -r requirements.txt')")
+            print(f"  [-] {pkg_name}: not installed")
 
     print("\n✅ Diagnostics completed.")
 
 
 def cmd_stats(args: argparse.Namespace) -> None:
     """Print database statistics."""
-    if not Path(DB_PATH).exists():
+    if not Path(DB_PATH).exists() and DB.backend_name() == "sqlite":
         print(f"Database file '{DB_PATH}' not found.")
         return
 
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    cur = conn.cursor()
+    async def _run() -> None:
+        from bot.database import get_admin_overview
+        await init_db()
+        ov = await get_admin_overview()
+        print("\n📊 Database Summary:")
+        print(f"  • Backend: {ov['db_backend']} (persistent={ov['db_persistent']})")
+        print(f"  • Stored Quizzes: {ov['total_quizzes']}")
+        print(f"  • Registered Users: {ov['total_users']} (24h active: {ov['active_24h']})")
+        print(f"  • Exams Completed: {ov['total_exams']}")
+        print(f"  • Known Channels/Groups: {ov['total_channels']}")
+        await DB.close()
 
-    try:
-        total_quizzes = cur.execute("SELECT COUNT(*) FROM quizzes").fetchone()[0]
-    except Exception:
-        total_quizzes = 0
-
-    try:
-        total_users = cur.execute("SELECT COUNT(*) FROM user_settings").fetchone()[0]
-    except Exception:
-        total_users = 0
-
-    try:
-        total_exams = cur.execute("SELECT COUNT(*) FROM exam_results").fetchone()[0]
-    except Exception:
-        total_exams = 0
-
-    try:
-        top_exams = cur.execute("SELECT user_name, percentage, duration FROM exam_results ORDER BY percentage DESC LIMIT 3").fetchall()
-    except Exception:
-        top_exams = []
-
-    print("\n📊 Database Summary:")
-    print(f"  • Stored Quizzes: {total_quizzes}")
-    print(f"  • Registered Users: {total_users}")
-    print(f"  • Exams Completed: {total_exams}")
-
-    if top_exams:
-        print("\n🏆 Top Exam Performers:")
-        for idx, row in enumerate(top_exams, start=1):
-            print(f"  {idx}. {row['user_name']} - {row['percentage']}% ({row['duration']}s)")
-
-    conn.close()
+    asyncio.run(_run())
 
 
 def cmd_export(args: argparse.Namespace) -> None:
     """Export quizzes directly from database to a local file."""
-    if not Path(DB_PATH).exists():
+    if not Path(DB_PATH).exists() and DB.backend_name() == "sqlite":
         print(f"Error: Database file '{DB_PATH}' not found.")
         return
 
-    import json
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    cur = conn.cursor()
+    async def _run() -> None:
+        from bot.database import fetch_user_quizzes
+        await init_db()
+        quizzes = await fetch_user_quizzes(None, limit=5000)
+        if not quizzes:
+            print("No quizzes found in database to export.")
+            await DB.close()
+            return
+        default_filename, data_bytes = create_export_file(quizzes, args.format.lower())
+        output_path = Path(args.output) if args.output else ROOT_DIR / default_filename
+        output_path.write_bytes(data_bytes)
+        print(f"✅ Exported {len(quizzes)} quizzes to: {output_path.resolve()}")
+        await DB.close()
 
-    try:
-        rows = cur.execute("SELECT quiz_id, question, options, correct_option, explanation, created_at FROM quizzes ORDER BY created_at DESC").fetchall()
-    except Exception as e:
-        print(f"Error reading quizzes: {e}")
-        conn.close()
-        return
-
-    if not rows:
-        print("No quizzes found in database to export.")
-        conn.close()
-        return
-
-    quizzes = []
-    for r in rows:
-        try:
-            opts = json.loads(r["options"] or "[]")
-        except Exception:
-            opts = [p for p in (r["options"] or "").split(":::") if p]
-        quizzes.append({
-            "quiz_id": r["quiz_id"],
-            "question": r["question"],
-            "options": opts,
-            "correct_option": r["correct_option"],
-            "explanation": r["explanation"] or "",
-        })
-
-    fmt = args.format.lower()
-    default_filename, data_bytes = create_export_file(quizzes, fmt)
-    output_path = Path(args.output) if args.output else ROOT_DIR / default_filename
-
-    with open(output_path, "wb") as f:
-        f.write(data_bytes)
-
-    print(f"✅ Exported {len(quizzes)} quizzes to: {output_path.resolve()}")
-    conn.close()
+    asyncio.run(_run())
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="MCQ Bot 35 Management CLI")
+    parser = argparse.ArgumentParser(description=f"MCQ Bot 35 v{BOT_VERSION} Management CLI")
     subparsers = parser.add_subparsers(dest="command", help="Available commands")
 
-    # run
-    subparsers.add_parser("run", help="Run the Telegram Bot")
+    subparsers.add_parser("run", help="Run the Telegram Bot (polling mode)")
 
-    # test
+    serve_p = subparsers.add_parser("serve", help="Run FastAPI ASGI web & webhook server")
+    serve_p.add_argument("--host", default="0.0.0.0", help="Bind host (default: 0.0.0.0)")
+    serve_p.add_argument("--port", type=int, default=PORT, help=f"Bind port (default: {PORT})")
+
+    subparsers.add_parser("migrate", help="Initialize database schema and apply migrations")
+
+    wh_p = subparsers.add_parser("webhook", help="Manage Telegram webhook")
+    wh_p.add_argument("action", choices=["set", "info", "delete"], help="Webhook action")
+    wh_p.add_argument("--url", help="Public base URL (e.g. https://your-app.vercel.app)")
+    wh_p.add_argument("--drop-pending", action="store_true", help="Drop pending Telegram updates")
+
     test_p = subparsers.add_parser("test", help="Run all unit tests")
     test_p.add_argument("-v", "--verbose", action="store_true", help="Verbose test output")
 
-    # check
     subparsers.add_parser("check", help="Run diagnostics check on environment and dependencies")
-
-    # stats
     subparsers.add_parser("stats", help="Display summary database statistics")
 
-    # export
-    export_p = subparsers.add_parser("export", help="Export quizzes to CSV, JSON, GIFT, or TXT")
-    export_p.add_argument("-f", "--format", choices=["csv", "json", "gift", "text", "txt"], default="csv", help="Export format (default: csv)")
+    export_p = subparsers.add_parser("export", help="Export quizzes to CSV, JSON, GIFT, Anki TSV, HTML, or TXT")
+    export_p.add_argument(
+        "-f", "--format",
+        choices=["csv", "json", "gift", "text", "txt", "anki_tsv", "tsv", "html"],
+        default="csv",
+        help="Export format (default: csv)",
+    )
     export_p.add_argument("-o", "--output", help="Output file path (optional)")
 
     args = parser.parse_args()
-    if args.command == "run":
-        cmd_run(args)
-    elif args.command == "test":
-        cmd_test(args)
-    elif args.command == "check":
-        cmd_check(args)
-    elif args.command == "stats":
-        cmd_stats(args)
-    elif args.command == "export":
-        cmd_export(args)
+    handlers = {
+        "run": cmd_run,
+        "serve": cmd_serve,
+        "migrate": cmd_migrate,
+        "webhook": cmd_webhook,
+        "test": cmd_test,
+        "check": cmd_check,
+        "stats": cmd_stats,
+        "export": cmd_export,
+    }
+    fn = handlers.get(args.command)
+    if fn:
+        fn(args)
     else:
         parser.print_help()
 

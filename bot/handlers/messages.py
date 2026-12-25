@@ -1,52 +1,62 @@
 """
-Message handlers for incoming text, group chats, channel posts, and uploaded files.
+Message handlers for incoming text, group chats, channel posts, native Quiz Polls,
+and uploaded files (.txt, .md, .csv, .json, .gift, .docx).
 """
 
 import contextlib
+import hashlib
 import logging
 import re
 from typing import Optional
 
 try:
-    from telegram import Message, Update
+    from telegram import Message, Poll, Update
     from telegram.constants import ChatType
     from telegram.ext import ContextTypes
 except ImportError:
     class _Mock:
-        pass
+        PRIVATE = "private"
+        GROUP = "group"
+        SUPERGROUP = "supergroup"
+        CHANNEL = "channel"
+        QUIZ = "quiz"
+        DEFAULT_TYPE = object
     Message = _Mock
+    Poll = _Mock
     Update = _Mock
     ChatType = _Mock
     ContextTypes = _Mock
 
-from bot.config import (
-    GROUP_AUTO_PARSE_MCQS,
-    Target,
-)
+from bot.config import GROUP_AUTO_PARSE_MCQS
+from bot.core.formatting import esc, safe_reply
+from bot.core.middleware import enforce_guards
 from bot.database import (
     DB,
-    get_user_settings,
+    get_bot_config,
+    get_group_settings,
     resolve_user_lang,
+    save_quiz,
 )
 from bot.handlers.commands import run_ai_flow, send_text_reply
 from bot.i18n.texts import get_text
 from bot.keyboards.inline import (
     build_wizard_cancel_keyboard,
     build_wizard_choices_keyboard,
-    build_wizard_completed_keyboard,
 )
-from bot.parsers.document_parser import read_telegram_file
+from bot.parsers.document_parser import (
+    parse_uploaded_document,
+    read_telegram_file_bytes,
+)
 from bot.parsers.mcq_parser import looks_like_mcq_batch
 from bot.services.wizard_service import (
     QuestionWizard,
-    cancel_wizard,
     finish_wizard_and_publish,
-    get_wizard,
+    get_wizard_async,
+    save_wizard_async,
 )
 from bot.utils.helpers import (
     detect_inline_ai_request,
     extract_message_text,
-    format_target_label,
     infer_lang,
     remove_bot_mentions,
     resolve_chat_title,
@@ -73,33 +83,28 @@ async def handle_wizard_step(
     lang: str,
     context: ContextTypes.DEFAULT_TYPE,
 ) -> None:
-    """Handle text input during active question creation wizard."""
+    """Handle text input during an active persisted question creation wizard."""
     if wizard.step == "question":
         wizard.question = raw_text.strip()
         wizard.step = "options"
+        await save_wizard_async(wizard)
         prompt = (
-            "📝 *الخيارات المقترحة (الخطوة 2 من 3)*\n"
+            "📝 <b>الخيارات المقترحة (الخطوة 2 من 3)</b>\n"
             "───────────────────────\n"
-            f"السؤال: *{wizard.question}*\n\n"
+            f"السؤال: <b>{esc(wizard.question)}</b>\n\n"
             "أرسل الآن الخيارات المقترحة (كل خيار في سطر مستقل):\n\n"
-            "💡 *مثال:*\n"
-            "الخيار الأول\n"
-            "الخيار الثاني\n"
-            "الخيار الثالث\n"
-            "الخيار الرابع"
+            "💡 <i>مثال:</i>\n"
+            "الخيار الأول\nالخيار الثاني\nالخيار الثالث\nالخيار الرابع"
             if lang == "ar"
             else
-            "📝 *Options (Step 2 of 3)*\n"
+            "📝 <b>Options (Step 2 of 3)</b>\n"
             "───────────────────────\n"
-            f"Question: *{wizard.question}*\n\n"
+            f"Question: <b>{esc(wizard.question)}</b>\n\n"
             "Send the choices now (one choice per line):\n\n"
-            "💡 *Example:*\n"
-            "Option 1\n"
-            "Option 2\n"
-            "Option 3\n"
-            "Option 4"
+            "💡 <i>Example:</i>\n"
+            "Option 1\nOption 2\nOption 3\nOption 4"
         )
-        await send_text_reply(message, prompt, reply_markup=build_wizard_cancel_keyboard(lang), parse_mode="Markdown")
+        await safe_reply(message, prompt, reply_markup=build_wizard_cancel_keyboard(lang), parse_mode="HTML")
         return
 
     if wizard.step == "options":
@@ -114,25 +119,26 @@ async def handle_wizard_step(
                 if lang == "ar"
                 else "⚠️ Please provide at least 2 choices (one per line)."
             )
-            await send_text_reply(message, warn, reply_markup=build_wizard_cancel_keyboard(lang))
+            await safe_reply(message, warn, reply_markup=build_wizard_cancel_keyboard(lang))
             return
         if len(opts) > 10:
             opts = opts[:10]
         wizard.options = opts
         wizard.step = "correct"
+        await save_wizard_async(wizard)
         prompt = (
-            "🎯 *تحديد الإجابة الصحيحة (الخطوة 3 من 3)*\n"
+            "🎯 <b>تحديد الإجابة الصحيحة (الخطوة 3 من 3)</b>\n"
             "───────────────────────\n"
-            f"السؤال: *{wizard.question}*\n\n"
+            f"السؤال: <b>{esc(wizard.question)}</b>\n\n"
             "اضغط على الخيار الصحيح من الأزرار أدناه:"
             if lang == "ar"
             else
-            "🎯 *Select Correct Answer (Step 3 of 3)*\n"
+            "🎯 <b>Select Correct Answer (Step 3 of 3)</b>\n"
             "───────────────────────\n"
-            f"Question: *{wizard.question}*\n\n"
+            f"Question: <b>{esc(wizard.question)}</b>\n\n"
             "Tap the correct choice below:"
         )
-        await send_text_reply(message, prompt, reply_markup=build_wizard_choices_keyboard(wizard.options, lang), parse_mode="Markdown")
+        await safe_reply(message, prompt, reply_markup=build_wizard_choices_keyboard(wizard.options, lang), parse_mode="HTML")
         return
 
     if wizard.step == "explanation":
@@ -155,17 +161,19 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
 
     lang = await resolve_user_lang(user.id, getattr(user, "language_code", None), raw_text) if user else infer_lang(None, raw_text)
+    if not await enforce_guards(update, context, lang=lang):
+        return
+
     inline_request = detect_inline_ai_request(raw_text)
 
     # Private chat flow
     if chat.type == ChatType.PRIVATE:
         if user:
-            wizard = get_wizard(user.id)
+            wizard = await get_wizard_async(user.id)
             if wizard and wizard.chat_id == chat.id:
                 await handle_wizard_step(wizard, message, raw_text, lang, context)
                 return
 
-        # Reply keyboard quick actions
         btn_clean = raw_text.strip()
         if btn_clean in {"✍️ إنشاء سؤال جديد", "✍️ Create Question"}:
             from bot.handlers.commands import create_handler
@@ -174,6 +182,10 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         if btn_clean in {"🎯 بدء اختبار تفاعلي", "🎯 Start Exam"}:
             from bot.handlers.commands import exam_handler
             await exam_handler(update, context)
+            return
+        if btn_clean in {"📚 بنك الأسئلة", "📚 Quiz Bank"}:
+            from bot.handlers.bank import bank_handler
+            await bank_handler(update, context)
             return
         if btn_clean in {"🎓 بطاقة إنجازاتي", "🎓 My Report Card"}:
             from bot.handlers.commands import mystats_handler
@@ -192,9 +204,11 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             await ai_handler(update, context)
             return
 
-        # Arabic commands support (with or without slash)
+        # Arabic command aliases (with or without slash)
         first_token = raw_text.strip().lstrip("/").split()[0].lower() if raw_text.strip() else ""
         if raw_text.strip().startswith("/") or len(raw_text.strip().split()) == 1:
+            from bot.handlers.admin import admin_handler
+            from bot.handlers.bank import bank_handler, group_settings_handler
             from bot.handlers.commands import (
                 ai_handler,
                 create_handler,
@@ -253,6 +267,14 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 "اللغة": language_handler,
                 "امثلة": examples_handler,
                 "أمثلة": examples_handler,
+                "بنك": bank_handler,
+                "اسئلتي": bank_handler,
+                "أسئلتي": bank_handler,
+                "ادمن": admin_handler,
+                "أدمن": admin_handler,
+                "إدارة": admin_handler,
+                "ادارة": admin_handler,
+                "اعدادات_المجموعة": group_settings_handler,
             }
             if first_token in arabic_cmd_map:
                 await arabic_cmd_map[first_token](update, context)
@@ -286,7 +308,10 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     inline_request = detect_inline_ai_request(cleaned_text)
 
     if not targeted:
-        if GROUP_AUTO_PARSE_MCQS and inline_request and user:
+        global_auto_parse = (await get_bot_config("global_group_auto_parse", "true") or "true").strip().lower() in {"1", "true", "yes", "on"}
+        group_cfg = await get_group_settings(chat.id, title=resolve_chat_title(chat))
+        auto_parse_enabled = GROUP_AUTO_PARSE_MCQS and global_auto_parse and group_cfg.get("auto_parse", True)
+        if auto_parse_enabled and inline_request and user:
             await run_ai_flow(
                 message=message,
                 context=context,
@@ -297,7 +322,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 explicit_target=chat.id,
             )
             return
-        if GROUP_AUTO_PARSE_MCQS and looks_like_mcq_batch(raw_text):
+        if auto_parse_enabled and looks_like_mcq_batch(raw_text):
             await enqueue_mcq(
                 message,
                 context,
@@ -334,7 +359,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
 
 async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle uploaded files (such as .txt files with questions or study material)."""
+    """Handle uploaded quiz/study files (.txt, .md, .csv, .json, .gift, .docx)."""
     message = update.effective_message
     user = update.effective_user
     chat = update.effective_chat
@@ -343,26 +368,30 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     doc = message.document
     filename = (doc.file_name or "").lower()
-    if not (filename.endswith(".txt") or filename.endswith(".text") or filename.endswith(".csv")):
+    allowed_exts = (".txt", ".text", ".md", ".csv", ".json", ".gift", ".docx")
+    if not filename.endswith(allowed_exts):
         return
 
     lang = await resolve_user_lang(user.id, getattr(user, "language_code", None), "") if user else "ar"
+    if not await enforce_guards(update, context, lang=lang):
+        return
+
     status_msg = None
     with contextlib.suppress(Exception):
         status_msg = await message.reply_text(get_text("document_parsing", lang, filename=doc.file_name or "file"))
 
-    text_content = await read_telegram_file(context.bot, doc.file_id, doc.file_name or "")
-    if not text_content:
+    raw_bytes = await read_telegram_file_bytes(context.bot, doc.file_id)
+    if not raw_bytes:
         if status_msg:
             with contextlib.suppress(Exception):
                 await status_msg.edit_text(get_text("document_empty", lang))
         return
 
-    # Check if caption had an AI instruction
+    parsed_quizzes, text_content = parse_uploaded_document(raw_bytes, doc.file_name or "")
     caption = (message.caption or "").strip()
     inline_request = detect_inline_ai_request(caption) if caption else None
 
-    if inline_request and user:
+    if inline_request and user and text_content:
         if status_msg:
             with contextlib.suppress(Exception):
                 await status_msg.delete()
@@ -377,21 +406,60 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         )
         return
 
-    # Parse MCQs directly
-    success = await enqueue_mcq(
-        message,
-        context,
-        owner_user_id=user.id if user else 0,
-        is_private=(chat.type == ChatType.PRIVATE),
-        notify_fail=False,
-        text_override=text_content,
-    )
+    if parsed_quizzes:
+        queued = await enqueue_quiz_items(
+            target=chat.id,
+            quizzes=parsed_quizzes,
+            context=context,
+            owner_user_id=user.id if user else 0,
+            lang=lang,
+            source_chat_id=chat.id,
+            source_chat_type=chat.type,
+            source_message_id=message.message_id,
+            delete_source=False,
+        )
+        if status_msg:
+            with contextlib.suppress(Exception):
+                if queued > 0:
+                    await status_msg.edit_text(get_text("document_success", lang, count=queued))
+                else:
+                    await status_msg.edit_text(get_text("document_empty", lang))
+        return
+
     if status_msg:
         with contextlib.suppress(Exception):
-            if success:
-                await status_msg.delete()
-            else:
-                await status_msg.edit_text(get_text("document_empty", lang))
+            await status_msg.edit_text(get_text("document_empty", lang))
+
+
+async def handle_poll_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Capture forwarded/sent native Telegram Quiz Polls in private chat into the user's Quiz Bank."""
+    message = update.effective_message
+    chat = update.effective_chat
+    user = update.effective_user
+    if not message or not chat or not user or chat.type != ChatType.PRIVATE:
+        return
+    poll = getattr(message, "poll", None)
+    if not poll or getattr(poll, "type", "") != Poll.QUIZ:
+        return
+    correct_id = getattr(poll, "correct_option_id", None)
+    if correct_id is None:
+        return
+    options = [getattr(o, "text", str(o)) for o in (getattr(poll, "options", None) or [])]
+    if len(options) < 2:
+        return
+    question = getattr(poll, "question", "") or ""
+    explanation = getattr(poll, "explanation", "") or ""
+    quiz_id = hashlib.md5((question + ":::" + ":::".join(options)).encode()).hexdigest()
+    await save_quiz(
+        quiz_id=quiz_id,
+        question=question,
+        options=options,
+        correct_option=int(correct_id),
+        user_id=user.id,
+        explanation=explanation,
+    )
+    lang = await resolve_user_lang(user.id, getattr(user, "language_code", None), question)
+    await send_text_reply(message, get_text("poll_saved", lang, quiz_id=quiz_id[:8]))
 
 
 async def handle_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -404,12 +472,18 @@ async def handle_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE
         return
 
     lang = infer_lang(None, text)
-    conn = await DB.conn()
-    await conn.execute(
-        "INSERT OR IGNORE INTO known_channels(chat_id, title) VALUES (?, ?)",
-        (post.chat.id, resolve_chat_title(post.chat)),
-    )
-    await conn.commit()
+    be = await DB.backend()
+    if be.dialect == "postgres":
+        await be.execute(
+            "INSERT INTO known_channels(chat_id, title) VALUES (?, ?) ON CONFLICT (chat_id) DO NOTHING",
+            (post.chat.id, resolve_chat_title(post.chat)),
+        )
+    else:
+        await be.execute(
+            "INSERT OR IGNORE INTO known_channels(chat_id, title) VALUES (?, ?)",
+            (post.chat.id, resolve_chat_title(post.chat)),
+        )
+    await be.commit()
 
     inline_request = detect_inline_ai_request(text)
     if inline_request:

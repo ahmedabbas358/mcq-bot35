@@ -63,19 +63,22 @@ def build_main_keyboard(lang: str = "ar") -> InlineKeyboardMarkup:
                 InlineKeyboardButton("🎯 بدء اختبار تفاعلي", callback_data="cmd:exam"),
             ],
             [
+                InlineKeyboardButton("📚 بنك الأسئلة", callback_data="bank:1"),
                 InlineKeyboardButton("🤖 توليد بالذكاء الاصطناعي", callback_data="panel:ai"),
-                InlineKeyboardButton("📚 أدوات المذاكرة", callback_data="study"),
             ],
             [
+                InlineKeyboardButton("📖 أدوات المذاكرة", callback_data="study"),
                 InlineKeyboardButton("🏆 لوحة المتصدرين", callback_data="cmd:leaderboard"),
+            ],
+            [
                 InlineKeyboardButton("📤 تصدير بنك الأسئلة", callback_data="panel:export"),
-            ],
-            [
                 InlineKeyboardButton("📋 نموذج التنسيق", callback_data="cmd:format"),
-                InlineKeyboardButton("⚙️ الإعدادات والتحكم", callback_data="settings"),
             ],
             [
+                InlineKeyboardButton("⚙️ الإعدادات والتحكم", callback_data="settings"),
                 InlineKeyboardButton("📊 الإحصائيات", callback_data="stats"),
+            ],
+            [
                 InlineKeyboardButton("❓ دليل المساعدة الشامل", callback_data="help"),
             ],
         ])
@@ -85,19 +88,22 @@ def build_main_keyboard(lang: str = "ar") -> InlineKeyboardMarkup:
             InlineKeyboardButton("🎯 Start Exam", callback_data="cmd:exam"),
         ],
         [
+            InlineKeyboardButton("📚 Quiz Bank", callback_data="bank:1"),
             InlineKeyboardButton("🤖 AI Generator", callback_data="panel:ai"),
-            InlineKeyboardButton("📚 Study Pack", callback_data="study"),
         ],
         [
+            InlineKeyboardButton("📖 Study Pack", callback_data="study"),
             InlineKeyboardButton("🏆 Leaderboard", callback_data="cmd:leaderboard"),
+        ],
+        [
             InlineKeyboardButton("📤 Export Quizzes", callback_data="panel:export"),
-        ],
-        [
             InlineKeyboardButton("📋 Copyable Template", callback_data="cmd:format"),
-            InlineKeyboardButton("⚙️ Settings", callback_data="settings"),
         ],
         [
+            InlineKeyboardButton("⚙️ Settings", callback_data="settings"),
             InlineKeyboardButton("📊 Stats", callback_data="stats"),
+        ],
+        [
             InlineKeyboardButton("❓ Help Guide", callback_data="help"),
         ],
     ])
@@ -355,6 +361,10 @@ def build_export_keyboard(lang: str = "ar") -> InlineKeyboardMarkup:
             InlineKeyboardButton("🎓 Moodle / Anki (GIFT)" if is_ar else "🎓 GIFT (Moodle / Anki)", callback_data="export:gift"),
             InlineKeyboardButton("📝 ملف نصي (TXT)" if is_ar else "📝 Plain Text (TXT)", callback_data="export:text"),
         ],
+        [
+            InlineKeyboardButton("🃏 Anki TSV (بطاقات)" if is_ar else "🃏 Anki TSV (Flashcards)", callback_data="export:anki_tsv"),
+            InlineKeyboardButton("🖨 HTML (ورقة طباعة)" if is_ar else "🖨 HTML (Printable)", callback_data="export:html"),
+        ],
         [InlineKeyboardButton("« الرئيسية" if is_ar else "« Home", callback_data="home")],
     ])
 
@@ -425,3 +435,173 @@ def build_exam_question_keyboard(options: List[str], current_idx: int, total_cou
     cancel_label = "❌ إنهاء الاختبار" if lang == "ar" else "❌ Quit Exam"
     rows.append([InlineKeyboardButton(cancel_label, callback_data="exam_quit")])
     return InlineKeyboardMarkup(rows)
+
+
+def build_wizard_confirm_keyboard(lang: str = "ar") -> InlineKeyboardMarkup:
+    """Build Publish Now / Save Only / Cancel buttons for the final step of question wizard."""
+    is_ar = lang == "ar"
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("⏭ تخطي الشرح والنشر فوراً" if is_ar else "⏭ Skip & Publish Now", callback_data="wiz:skip_explanation")],
+        [InlineKeyboardButton("💾 حفظ في بنك الأسئلة فقط" if is_ar else "💾 Save to Bank Only", callback_data="wiz:save_only")],
+        [InlineKeyboardButton("❌ إلغاء" if is_ar else "❌ Cancel", callback_data="wiz:cancel")],
+    ])
+
+
+def build_admin_keyboard(lang: str, cfg: Dict[str, str]) -> InlineKeyboardMarkup:
+    """Build Telegram /admin inline dashboard keyboard."""
+    is_ar = lang == "ar"
+    maint = cfg.get("maintenance_mode", "false").lower() in {"1", "true", "yes", "on"}
+    global_ai = cfg.get("global_ai_enabled", "true").lower() in {"1", "true", "yes", "on"}
+    auto_parse = cfg.get("global_group_auto_parse", "true").lower() in {"1", "true", "yes", "on"}
+    quota = cfg.get("ai_daily_quota", "30")
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(
+                f"🚧 {'الصيانة' if is_ar else 'Maint'}: {'ON' if maint else 'OFF'}",
+                callback_data="admin:toggle_maint",
+            ),
+            InlineKeyboardButton(
+                f"🤖 {'الذكاء' if is_ar else 'AI'}: {'ON' if global_ai else 'OFF'}",
+                callback_data="admin:toggle_ai",
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                f"👥 {'تحليل المجموعات' if is_ar else 'Auto-Parse'}: {'ON' if auto_parse else 'OFF'}",
+                callback_data="admin:toggle_autoparse",
+            ),
+            InlineKeyboardButton(
+                f"📊 {'الحصة' if is_ar else 'Quota'}: {quota}",
+                callback_data="admin:quota",
+            ),
+        ],
+        [
+            InlineKeyboardButton("👥 المستخدمون" if is_ar else "👥 Users", callback_data="admin:users"),
+            InlineKeyboardButton("📢 القنوات" if is_ar else "📢 Channels", callback_data="admin:channels"),
+        ],
+        [
+            InlineKeyboardButton("🌐 الويبهوك" if is_ar else "🌐 Webhook", callback_data="admin:webhook"),
+            InlineKeyboardButton("🔄 مزامنة الويبهوك" if is_ar else "🔄 Sync Webhook", callback_data="admin:webhook_sync"),
+        ],
+        [
+            InlineKeyboardButton("📋 السجلات" if is_ar else "📋 Audit Logs", callback_data="admin:logs"),
+            InlineKeyboardButton("🧹 تنظيف" if is_ar else "🧹 Cleanup", callback_data="admin:cleanup"),
+        ],
+        [
+            InlineKeyboardButton("🔁 تحديث" if is_ar else "🔁 Refresh", callback_data="admin:panel"),
+            InlineKeyboardButton("« الرئيسية" if is_ar else "« Home", callback_data="home"),
+        ],
+    ])
+
+
+def build_admin_quota_keyboard(lang: str, current_quota: int = 30) -> InlineKeyboardMarkup:
+    is_ar = lang == "ar"
+    values = [0, 10, 20, 30, 50, 100]
+    rows = []
+    row = []
+    for v in values:
+        label = ("غير محدود" if is_ar else "Unlimited") if v == 0 else str(v)
+        row.append(InlineKeyboardButton(_selected_label(label, current_quota == v), callback_data=f"admin:setquota:{v}"))
+        if len(row) == 3:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([InlineKeyboardButton("« لوحة الإدارة" if is_ar else "« Admin", callback_data="admin:panel")])
+    return InlineKeyboardMarkup(rows)
+
+
+def build_bank_keyboard(
+    items: List[Dict],
+    page: int,
+    total_pages: int,
+    category: str,
+    categories: List[tuple],
+    lang: str = "ar",
+) -> InlineKeyboardMarkup:
+    """Build paginated Quiz Bank inline controls."""
+    is_ar = lang == "ar"
+    rows = []
+    for q in items:
+        qid = q["quiz_id"]
+        short_lbl = q["question"][:18] + "…" if len(q["question"]) > 18 else q["question"]
+        rows.append([
+            InlineKeyboardButton(f"📤 {short_lbl}", callback_data=f"repost:{qid}"),
+            InlineKeyboardButton("🗑", callback_data=f"bank_del:{qid}:{page}:{category[:16]}"),
+        ])
+
+    if categories:
+        cat_row = [InlineKeyboardButton(_selected_label("الكل" if is_ar else "All", not category), callback_data="bank_cat:all")]
+        for cname, cnt in categories[:2]:
+            cat_row.append(InlineKeyboardButton(_selected_label(f"{cname[:10]} ({cnt})", category == cname), callback_data=f"bank_cat:{cname[:20]}"))
+        rows.append(cat_row)
+
+    nav = []
+    if page > 1:
+        nav.append(InlineKeyboardButton("⬅️", callback_data=f"bank:{page - 1}:{category[:16]}"))
+    nav.append(InlineKeyboardButton(f"{page}/{total_pages}", callback_data=f"bank:{page}:{category[:16]}"))
+    if page < total_pages:
+        nav.append(InlineKeyboardButton("➡️", callback_data=f"bank:{page + 1}:{category[:16]}"))
+    rows.append(nav)
+
+    rows.append([
+        InlineKeyboardButton("🎯 اختبار من هذه الأسئلة" if is_ar else "🎯 Start Exam", callback_data=f"exam_start:mine:10:{category[:16]}"),
+        InlineKeyboardButton("« الرئيسية" if is_ar else "« Home", callback_data="home"),
+    ])
+    return InlineKeyboardMarkup(rows)
+
+
+def build_exam_setup_keyboard(lang: str = "ar", categories: Optional[List[tuple]] = None) -> InlineKeyboardMarkup:
+    """Build interactive exam length and source selector."""
+    is_ar = lang == "ar"
+    rows = [
+        [
+            InlineKeyboardButton("5 " + ("أسئلة" if is_ar else "Qs"), callback_data="exam_start:auto:5:"),
+            InlineKeyboardButton("10 " + ("أسئلة" if is_ar else "Qs"), callback_data="exam_start:auto:10:"),
+            InlineKeyboardButton("15 " + ("سؤالاً" if is_ar else "Qs"), callback_data="exam_start:auto:15:"),
+            InlineKeyboardButton("20 " + ("سؤالاً" if is_ar else "Qs"), callback_data="exam_start:auto:20:"),
+        ],
+        [
+            InlineKeyboardButton("👤 أسئلتي فقط (10)" if is_ar else "👤 My Quizzes (10)", callback_data="exam_start:mine:10:"),
+            InlineKeyboardButton("🌐 بنك الأسئلة عشوائي (10)" if is_ar else "🌐 All Bank Random (10)", callback_data="exam_start:all:10:"),
+        ],
+    ]
+    if categories:
+        cat_row = []
+        for cname, cnt in categories[:3]:
+            cat_row.append(InlineKeyboardButton(f"🏷 {cname[:12]} ({cnt})", callback_data=f"exam_start:all:10:{cname[:16]}"))
+        rows.append(cat_row)
+    rows.append([InlineKeyboardButton("« الرئيسية" if is_ar else "« Home", callback_data="home")])
+    return InlineKeyboardMarkup(rows)
+
+
+def build_group_settings_keyboard(lang: str, gcfg: Dict) -> InlineKeyboardMarkup:
+    """Build per-group admin settings inline keyboard."""
+    is_ar = lang == "ar"
+    ap = bool(gcfg.get("auto_parse", True))
+    fb = bool(gcfg.get("fun_breaks", False))
+    interval = gcfg.get("fun_interval", 6)
+    style = gcfg.get("fun_style", "mixed")
+    glang = gcfg.get("language", "auto")
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(
+                f"🤖 {'التحليل التلقائي' if is_ar else 'Auto-Parse'}: {'✅' if ap else '❌'}",
+                callback_data="grp:toggle_autoparse",
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                f"🎉 {'الفواصل الترفيهية' if is_ar else 'Fun Breaks'}: {'✅' if fb else '❌'}",
+                callback_data="grp:toggle_fun",
+            ),
+        ],
+        [
+            InlineKeyboardButton(f"⏱ {'المعدل' if is_ar else 'Every'}: {interval}", callback_data="grp:cycle_interval"),
+            InlineKeyboardButton(f"🎨 {'النمط' if is_ar else 'Style'}: {style}", callback_data="grp:cycle_style"),
+        ],
+        [
+            InlineKeyboardButton(f"🌐 {'اللغة' if is_ar else 'Lang'}: {glang}", callback_data="grp:cycle_lang"),
+        ],
+    ])
+

@@ -1,17 +1,21 @@
 [project]
 name = "mcq-bot35"
-version = "0.1.0"
-description = "Telegram MCQ Bot"
+version = "3.0.0"
+description = "Telegram MCQ Bot v3.0 — Vercel Serverless & Multi-Backend"
 requires-python = ">=3.12"
 
 dependencies = [
-    "python-telegram-bot==21.6",
-    "aiosqlite",
-    "psutil",
-    "langdetect",
-    "openai>=1.0.0",
-    "Flask"
+    "python-telegram-bot>=21.6",
+    "fastapi>=0.115.0",
+    "uvicorn>=0.32.0",
+    "httpx>=0.27.0",
+    "aiosqlite>=0.20.0",
+    "psycopg[binary]>=3.2.0",
+    "openai>=1.50.0",
+    "python-dotenv>=1.0.0",
+    "langdetect>=1.0.9",
+    "psutil>=5.9.0",
 ]
 
 [tool.vercel]
-entrypoint = "keep_alive:app"
+entrypoint = "api.index:app"

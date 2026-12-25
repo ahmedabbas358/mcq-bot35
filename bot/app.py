@@ -1,12 +1,12 @@
 """
-Main Telegram Bot Application Builder, lifecycle hooks, and runner.
+Main Telegram Bot Application Builder, lifecycle hooks, global error handler, and runner.
+Supports both serverless webhook mode (Vercel) and long-polling mode cleanly.
 """
 
 import asyncio
 import contextlib
 import logging
 import os
-import time
 
 try:
     from telegram import BotCommand, BotCommandScopeDefault, Update
@@ -14,6 +14,7 @@ try:
         ApplicationBuilder,
         CallbackQueryHandler,
         CommandHandler,
+        InlineQueryHandler,
         MessageHandler,
         filters,
     )
@@ -24,20 +25,27 @@ except ImportError:
     ApplicationBuilder = None
     CallbackQueryHandler = None
     CommandHandler = None
+    InlineQueryHandler = None
     MessageHandler = None
     filters = None
 
 from bot.config import (
+    BOT_VERSION,
     CONCURRENT_UPDATES,
     ENABLE_WEB_PREVIEW,
     GLOBAL_SEND_LIMIT,
     LONG_POLL_TIMEOUT,
+    get_bot_token,
 )
-from bot.database import DB, init_db
+from bot.database import DB, init_db, log_audit_event, run_maintenance_cleanup
 from bot.handlers import (
+    admin_handler,
     ai_handler,
     aidiag_handler,
     ask_handler,
+    ban_handler,
+    bank_handler,
+    broadcast_handler,
     callback_query_handler,
     clearchannel_handler,
     controls_handler,
@@ -54,13 +62,17 @@ from bot.handlers import (
     funmode_handler,
     funrate_handler,
     funstyle_handler,
+    group_settings_handler,
     handle_channel_post,
     handle_document,
+    handle_poll_message,
     handle_text,
     health_handler,
     help_handler,
+    inline_query_handler,
     language_handler,
     leaderboard_handler,
+    maintenance_handler,
     menu_handler,
     mystats_handler,
     provider_handler,
@@ -71,6 +83,7 @@ from bot.handlers import (
     setchannel_handler,
     setcount_handler,
     setmodel_handler,
+    setquota_handler,
     settings_handler,
     sharemode_handler,
     specialty_handler,
@@ -83,6 +96,9 @@ from bot.handlers import (
     toggleexplain_handler,
     tool_handler,
     tools_handler,
+    unban_handler,
+    vip_handler,
+    webhookinfo_handler,
 )
 from bot.utils.helpers import log_memory_usage
 from bot.utils.queue_manager import sender_tasks
@@ -95,75 +111,86 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
+async def register_bot_commands(bot) -> None:
+    """Register native Arabic and English Telegram command menus."""
+    if BotCommand is None or bot is None:
+        return
+    with contextlib.suppress(Exception):
+        commands_ar = [
+            BotCommand("start", "فتح القائمة الرئيسية التفاعلية"),
+            BotCommand("create", "إنشاء سؤال اختيار من متعدد خطوة بخطوة"),
+            BotCommand("exam", "بدء اختبار تفاعلي فوري"),
+            BotCommand("bank", "تصفح وإدارة بنك الأسئلة"),
+            BotCommand("ai", "توليد أسئلة بالذكاء الاصطناعي"),
+            BotCommand("study", "إنشاء حزمة مذاكرة وبطاقات استذكار"),
+            BotCommand("quizify", "تحويل نص أو مقال إلى أسئلة"),
+            BotCommand("leaderboard", "لوحة الشرف لأعلى الدرجات"),
+            BotCommand("export", "تصدير بنك الأسئلة (Excel/Moodle/Anki)"),
+            BotCommand("search", "البحث في بنك الأسئلة"),
+            BotCommand("mystats", "بطاقة إنجازاتي وسجل أدائي"),
+            BotCommand("format", "نموذج كتابة وتنسيق الأسئلة"),
+            BotCommand("difficulty", "تحديد مستوى الصعوبة"),
+            BotCommand("groupsettings", "إعدادات المجموعة (للمشرفين)"),
+            BotCommand("settings", "لوحة التحكم والإعدادات"),
+            BotCommand("stats", "إحصائيات الأسئلة والقنوات"),
+            BotCommand("help", "دليل المساعدة والتعليمات"),
+        ]
+        await bot.set_my_commands(commands_ar, scope=BotCommandScopeDefault(), language_code="ar")
+
+        commands_en = [
+            BotCommand("start", "Open Main Interactive Menu"),
+            BotCommand("create", "Step-by-step Question Builder"),
+            BotCommand("exam", "Start Interactive Quiz Exam"),
+            BotCommand("bank", "Browse & Manage Quiz Bank"),
+            BotCommand("ai", "Generate MCQs with AI"),
+            BotCommand("study", "Generate Study Pack & Flashcards"),
+            BotCommand("quizify", "Convert Text to MCQs"),
+            BotCommand("leaderboard", "View Top Scores Leaderboard"),
+            BotCommand("export", "Export Quizzes (Excel/Moodle/Anki)"),
+            BotCommand("search", "Search Quiz Bank"),
+            BotCommand("mystats", "My Performance Report Card"),
+            BotCommand("format", "Copyable Question Template"),
+            BotCommand("difficulty", "Set AI Difficulty Level"),
+            BotCommand("groupsettings", "Group Settings (Admins)"),
+            BotCommand("settings", "Settings Dashboard"),
+            BotCommand("stats", "Usage Statistics"),
+            BotCommand("help", "Help & Usage Guide"),
+        ]
+        await bot.set_my_commands(commands_en, scope=BotCommandScopeDefault())
+        logger.info("Native Telegram bot command menus registered successfully")
+
+
 async def schedule_cleanup() -> None:
-    """Daily cleanup task to prune quizzes older than 90 days and log memory."""
+    """Daily cleanup loop for polling mode (webhook mode uses Vercel Cron)."""
     while True:
         await asyncio.sleep(86400)
         try:
-            conn = await DB.conn()
-            ninety_days_ago = int(time.time()) - (90 * 24 * 60 * 60)
-            await conn.execute("DELETE FROM quizzes WHERE created_at > 0 AND created_at < ?", (ninety_days_ago,))
-            await conn.commit()
+            await run_maintenance_cleanup()
             log_memory_usage()
             logger.info("Daily cleanup completed successfully")
         except Exception as exc:
             logger.exception("Cleanup task error: %s", exc)
 
 
+async def error_handler(update: object, context) -> None:
+    """Global Telegram error handler logging uncaught exceptions cleanly."""
+    err = getattr(context, "error", None)
+    logger.exception("Unhandled Telegram error: %s", err)
+    with contextlib.suppress(Exception):
+        user = getattr(update, "effective_user", None)
+        uid = int(getattr(user, "id", 0) or 0)
+        await log_audit_event("ERROR", "telegram_handler_error", user_id=uid, details=str(err)[:500])
+
+
 async def post_init(application) -> None:
-    """Initialize DB schema, web preview server, bot command menus, and schedule tasks upon startup."""
+    """Initialize DB schema, command menus, and background cleanup (polling mode only)."""
     await init_db()
     me = await application.bot.get_me()
     application.bot_data["bot_username"] = me.username or ""
     application.bot_data["bot_id"] = me.id
-
-    # Register native Telegram Bot Command Menus for Arabic and English scopes
-    if BotCommand is not None:
-        with contextlib.suppress(Exception):
-            commands_ar = [
-                BotCommand("start", "فتح القائمة الرئيسية التفاعلية"),
-                BotCommand("create", "إنشاء سؤال اختيار من متعدد خطوة بخطوة"),
-                BotCommand("exam", "بدء اختبار تفاعلي فوري"),
-                BotCommand("ai", "توليد أسئلة بالذكاء الاصطناعي"),
-                BotCommand("study", "إنشاء حزمة مذاكرة وبطاقات استذكار"),
-                BotCommand("quizify", "تحويل نص أو مقال إلى أسئلة"),
-                BotCommand("leaderboard", "لوحة الشرف لأعلى الدرجات"),
-                BotCommand("export", "تصدير بنك الأسئلة (Excel/Moodle)"),
-                BotCommand("search", "البحث في بنك الأسئلة"),
-                BotCommand("mystats", "بطاقة إنجازاتي وسجل أدائي"),
-                BotCommand("format", "نموذج كتابة وتنسيق الأسئلة"),
-                BotCommand("difficulty", "تحديد مستوى الصعوبة"),
-                BotCommand("settings", "لوحة التحكم والإعدادات"),
-                BotCommand("stats", "إحصائيات الأسئلة والقنوات"),
-                BotCommand("help", "دليل المساعدة والتعليمات"),
-            ]
-            await application.bot.set_my_commands(commands_ar, scope=BotCommandScopeDefault(), language_code="ar")
-
-            commands_en = [
-                BotCommand("start", "Open Main Interactive Menu"),
-                BotCommand("create", "Step-by-step Question Builder"),
-                BotCommand("exam", "Start Interactive Quiz Exam"),
-                BotCommand("ai", "Generate MCQs with AI"),
-                BotCommand("study", "Generate Study Pack & Flashcards"),
-                BotCommand("quizify", "Convert Text to MCQs"),
-                BotCommand("leaderboard", "View Top Scores Leaderboard"),
-                BotCommand("export", "Export Quizzes to Excel/Moodle/JSON"),
-                BotCommand("search", "Search Quiz Bank"),
-                BotCommand("mystats", "My Performance Report Card"),
-                BotCommand("format", "Copyable Question Template"),
-                BotCommand("difficulty", "Set AI Difficulty Level"),
-                BotCommand("settings", "Settings Dashboard"),
-                BotCommand("stats", "Usage Statistics"),
-                BotCommand("help", "Help & Usage Guide"),
-            ]
-            await application.bot.set_my_commands(commands_en, scope=BotCommandScopeDefault())
-            logger.info("Native Telegram bot command menus registered successfully")
-
-    if ENABLE_WEB_PREVIEW:
-        with contextlib.suppress(Exception):
-            keep_alive()
+    await register_bot_commands(application.bot)
     application.create_task(schedule_cleanup())
-    logger.info("Bot initialized as @%s (ID: %s)", me.username, me.id)
+    logger.info("Bot v%s initialized as @%s (ID: %s)", BOT_VERSION, me.username, me.id)
 
 
 async def on_shutdown(application) -> None:
@@ -178,16 +205,25 @@ async def on_shutdown(application) -> None:
     logger.info("Shutdown completed successfully")
 
 
-def build_application():
-    """Build and configure the Telegram application with all handlers."""
+def build_application(for_webhook: bool = False):
+    """Build and configure the Telegram Application for webhook (Vercel) or polling mode."""
     if ApplicationBuilder is None:
         raise RuntimeError("python-telegram-bot is missing. Please run: pip install -r requirements.txt")
 
-    token = os.getenv("TELEGRAM_BOT_TOKEN") or os.getenv("BOT_TOKEN")
+    token = get_bot_token()
     if not token:
         raise RuntimeError("TELEGRAM_BOT_TOKEN environment variable is missing!")
 
-    builder = ApplicationBuilder().token(token).post_init(post_init)
+    builder = ApplicationBuilder().token(token)
+    if not for_webhook:
+        builder = builder.post_init(post_init)
+        if hasattr(builder, "post_shutdown"):
+            builder = builder.post_shutdown(on_shutdown)
+    else:
+        # Serverless webhook calls process_update directly without Updater polling
+        if hasattr(builder, "updater"):
+            builder = builder.updater(None)
+
     if hasattr(builder, "concurrent_updates"):
         builder = builder.concurrent_updates(CONCURRENT_UPDATES)
     if hasattr(builder, "connection_pool_size"):
@@ -200,8 +236,6 @@ def build_application():
         builder = builder.read_timeout(float(LONG_POLL_TIMEOUT + 5))
     if hasattr(builder, "write_timeout"):
         builder = builder.write_timeout(60.0)
-    if hasattr(builder, "post_shutdown"):
-        builder = builder.post_shutdown(on_shutdown)
     app = builder.build()
 
     # Core Navigation & Info Commands
@@ -218,6 +252,7 @@ def build_application():
     app.add_handler(CommandHandler("publishhere", publishhere_handler))
     app.add_handler(CommandHandler("clearchannel", clearchannel_handler))
     app.add_handler(CommandHandler("toggledelete", toggledelete_handler))
+    app.add_handler(CommandHandler("groupsettings", group_settings_handler))
 
     # AI Configuration & Profiles
     app.add_handler(CommandHandler("toggleai", toggleai_handler))
@@ -252,8 +287,9 @@ def build_application():
     app.add_handler(CommandHandler("funrate", funrate_handler))
     app.add_handler(CommandHandler("funstyle", funstyle_handler))
 
-    # Advanced Features: Export, Exam, Format & Leaderboard
+    # Quiz Bank, Export, Exam, Format & Leaderboard
     app.add_handler(CommandHandler(["create", "new"], create_handler))
+    app.add_handler(CommandHandler(["bank", "myquizzes"], bank_handler))
     app.add_handler(CommandHandler("search", search_handler))
     app.add_handler(CommandHandler(["mystats", "my_stats"], mystats_handler))
     app.add_handler(CommandHandler("export", export_handler))
@@ -261,29 +297,48 @@ def build_application():
     app.add_handler(CommandHandler(["leaderboard", "top"], leaderboard_handler))
     app.add_handler(CommandHandler("format", format_handler))
 
-    # Callbacks
+    # Admin Management Commands
+    app.add_handler(CommandHandler("admin", admin_handler))
+    app.add_handler(CommandHandler("ban", ban_handler))
+    app.add_handler(CommandHandler("unban", unban_handler))
+    app.add_handler(CommandHandler("vip", vip_handler))
+    app.add_handler(CommandHandler("maintenance", maintenance_handler))
+    app.add_handler(CommandHandler("setquota", setquota_handler))
+    app.add_handler(CommandHandler("broadcast", broadcast_handler))
+    app.add_handler(CommandHandler("webhookinfo", webhookinfo_handler))
+
+    # Inline Query & Callbacks
+    if InlineQueryHandler is not None:
+        app.add_handler(InlineQueryHandler(inline_query_handler))
     app.add_handler(CallbackQueryHandler(callback_query_handler))
 
     # Channel Posts
     app.add_handler(MessageHandler(filters.UpdateType.CHANNEL_POST & filters.ChatType.CHANNEL & (filters.TEXT | filters.Caption), handle_channel_post))
     app.add_handler(MessageHandler(filters.UpdateType.EDITED_CHANNEL_POST & filters.ChatType.CHANNEL & (filters.TEXT | filters.Caption), handle_channel_post))
 
-    # File / Document Uploads (e.g. .txt files with questions)
+    # Native Quiz Poll Capture
+    if hasattr(filters, "POLL"):
+        app.add_handler(MessageHandler(filters.POLL, handle_poll_message))
+
+    # File / Document Uploads (.txt, .md, .csv, .json, .gift, .docx)
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
 
     # Regular Messages & Captions
     app.add_handler(MessageHandler((filters.TEXT | filters.Caption) & ~filters.COMMAND, handle_text))
 
+    # Global Error Handler
+    app.add_error_handler(error_handler)
+
     return app
 
 
 def main() -> None:
-    """Start polling loop for bot and web healthcheck."""
+    """Start polling loop for bot and single web preview server."""
     if ENABLE_WEB_PREVIEW:
         with contextlib.suppress(Exception):
             keep_alive()
-    app = build_application()
-    logger.info("MCQ Bot v2.0 is starting long polling...")
+    app = build_application(for_webhook=False)
+    logger.info("MCQ Bot v%s is starting long polling...", BOT_VERSION)
     app.run_polling(
         allowed_updates=Update.ALL_TYPES,
         drop_pending_updates=True,
