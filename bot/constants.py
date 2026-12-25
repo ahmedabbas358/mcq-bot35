@@ -109,13 +109,28 @@ USER_SETTINGS_ALLOWED_COLUMNS: Set[str] = {
     "last_seen",
 }
 
+ADMIN_PERMISSIONS = ("users", "chats", "broadcast", "bank", "system")
+
 GROUP_SETTINGS_ALLOWED_COLUMNS: Set[str] = {
     "title",
+    "chat_type",
+    "username",
+    "enabled",
     "auto_parse",
+    "auto_delete_source",
+    "show_buttons",
+    "anonymous_polls",
+    "poll_timer",
+    "quiz_cooldown",
+    "protect_content",
+    "admin_only",
+    "welcome_enabled",
+    "signature",
     "fun_breaks",
     "fun_interval",
     "fun_style",
     "language",
+    "is_active",
     "updated_at",
 }
 

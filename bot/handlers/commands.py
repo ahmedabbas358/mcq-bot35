@@ -312,13 +312,33 @@ async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             await send_text_reply(message, get_text("queue_full", lang))
         return
 
+    from bot.core.middleware import is_admin_async
+    admin_flag = await is_admin_async(user.id) if user else False
+    start_text = get_text("start", lang)
+    with contextlib.suppress(Exception):
+        banner = (await get_bot_config("custom_start_banner", "") or "").strip()
+        if banner:
+            start_text = f"{banner}\n\n{start_text}"
     if getattr(message.chat, "type", None) == ChatType.PRIVATE:
         with contextlib.suppress(Exception):
             from bot.keyboards import build_reply_main_menu
             note = "🌟 تم تثبيت شريط الوصول السريع أسفل الشاشة لراحتك!" if lang == "ar" else "🌟 Quick access bar pinned below for convenience!"
-            await message.reply_text(note, reply_markup=build_reply_main_menu(lang))
+            await message.reply_text(note, reply_markup=build_reply_main_menu(lang, is_admin_user=admin_flag))
+        if user:
+            with contextlib.suppress(Exception):
+                us = await get_user_settings(user.id)
+                es = await fetch_user_exam_stats(user.id)
+                be = await DB.backend()
+                q_row = await be.fetchone("SELECT COUNT(*) AS cnt FROM quizzes WHERE user_id=?", (user.id,))
+                q_cnt = int(q_row["cnt"]) if q_row else 0
+                tgt_lbl = format_target_label(us.default_target, us.default_target_title, lang)
+                if lang == "ar":
+                    strip = f"\n\n📊 أسئلتك: {q_cnt} | اختباراتك: {es['total_exams']} | هدف النشر: {tgt_lbl}"
+                else:
+                    strip = f"\n\n📊 Your Quizzes: {q_cnt} | Exams: {es['total_exams']} | Target: {tgt_lbl}"
+                start_text = start_text + strip
 
-    await send_text_reply(message, get_text("start", lang), reply_markup=build_main_keyboard(lang))
+    await send_text_reply(message, start_text, reply_markup=build_main_keyboard(lang, is_admin_user=admin_flag))
 
 
 async def help_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -327,7 +347,12 @@ async def help_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if not message or not user:
         return
     lang = await resolve_user_lang(user.id, user.language_code, extract_message_text(message))
-    await send_text_reply(message, get_text("help", lang), reply_markup=build_main_keyboard(lang))
+    help_text = get_text("help", lang)
+    with contextlib.suppress(Exception):
+        footer = (await get_bot_config("custom_help_footer", "") or "").strip()
+        if footer:
+            help_text = f"{help_text}\n\n{footer}"
+    await send_text_reply(message, help_text, reply_markup=build_main_keyboard(lang))
 
 
 async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1148,7 +1173,7 @@ async def format_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
 
 async def leaderboard_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Display leaderboard for interactive exam participants."""
+    """Display live group poll leaderboard and interactive exam leaderboard."""
     message = update.effective_message
     chat = update.effective_chat
     user = update.effective_user
@@ -1156,34 +1181,57 @@ async def leaderboard_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
         return
     lang = await resolve_user_lang(user.id if user else 0, getattr(user, "language_code", None), "")
 
-    chat_filter = chat.id if chat.type in {ChatType.GROUP, ChatType.SUPERGROUP} else None
-    rows = await fetch_leaderboard(chat_filter, limit=10)
+    is_group = chat.type in {ChatType.GROUP, ChatType.SUPERGROUP}
+    chat_filter = chat.id if is_group else None
+    medals = ["🥇", "🥈", "🥉"] + ["🎖"] * 7
+    sections = []
 
-    if not rows:
-        empty_text = (
-            "🏆 <b>لوحة الشرف:</b>\n\nلا توجد نتائج مسجلة حتى الآن. ابدأ اختباراً الآن عبر /exam لتكون أول المتصدرين!"
+    if is_group:
+        from bot.database import fetch_group_poll_leaderboard
+        poll_rows = await fetch_group_poll_leaderboard(chat.id, limit=10)
+        if poll_rows:
+            hdr = "🏆 <b>أبطال الاستفتاءات المباشرة في المجموعة:</b>" if lang == "ar" else "🏆 <b>Live Group Quiz Poll Champions:</b>"
+            plines = [hdr]
+            for idx, r in enumerate(poll_rows):
+                medal = medals[idx] if idx < len(medals) else "•"
+                uname = esc(r.get("user_name", "Anonymous"))
+                streak_str = f" 🔥{r['best_streak']}" if int(r.get("best_streak") or 0) >= 2 else ""
+                plines.append(
+                    f"{medal} <b>{idx + 1}. {uname}</b> — {r['correct']}/{r['total']} ({r['accuracy']}%){streak_str}"
+                )
+            sections.append("\n".join(plines))
+
+    rows = await fetch_leaderboard(chat_filter, limit=5 if sections else 10)
+    if rows:
+        title = (
+            "🎯 <b>لوحة الشرف للاختبارات التفاعلية:</b>"
             if lang == "ar"
-            else "🏆 <b>Leaderboard:</b>\n\nNo exam results yet. Take an exam with /exam to be first!"
+            else "🎯 <b>Interactive Exam Leaderboard:</b>"
+        )
+        elines = [title]
+        for idx, r in enumerate(rows):
+            medal = medals[idx] if idx < len(medals) else "•"
+            uname = esc(r.get("user_name", "Anonymous"))
+            pct = r.get("percentage", 0)
+            score = r.get("score", 0)
+            total = r.get("total", 0)
+            dur = r.get("duration", 0)
+            if lang == "ar":
+                elines.append(f"{medal} <b>{idx + 1}. {uname}</b> — {pct}% ({score}/{total}) في {dur}ث")
+            else:
+                elines.append(f"{medal} <b>{idx + 1}. {uname}</b> — {pct}% ({score}/{total}) in {dur}s")
+        sections.append("\n".join(elines))
+
+    if not sections:
+        empty_text = (
+            "🏆 <b>لوحة الشرف:</b>\n\nلا توجد نتائج مسجلة حتى الآن. ابدأ اختباراً الآن عبر /exam أو /quiz لتكون أول المتصدرين!"
+            if lang == "ar"
+            else "🏆 <b>Leaderboard:</b>\n\nNo scores yet. Start with /exam or /quiz to be first!"
         )
         await safe_reply(message, empty_text, parse_mode="HTML")
         return
 
-    medals = ["🥇", "🥈", "🥉"] + ["🎖"] * 7
-    title = "🏆 <b>لوحة الشرف لأعلى النتائج:</b>" if lang == "ar" else "🏆 <b>Top Performers Leaderboard:</b>"
-    lines = [title, ""]
-    for idx, r in enumerate(rows):
-        medal = medals[idx] if idx < len(medals) else "•"
-        uname = esc(r.get("user_name", "Anonymous"))
-        pct = r.get("percentage", 0)
-        score = r.get("score", 0)
-        total = r.get("total", 0)
-        dur = r.get("duration", 0)
-        if lang == "ar":
-            lines.append(f"{medal} <b>{idx + 1}. {uname}</b> — {pct}% ({score}/{total}) في {dur}ث")
-        else:
-            lines.append(f"{medal} <b>{idx + 1}. {uname}</b> — {pct}% ({score}/{total}) in {dur}s")
-
-    await safe_reply(message, "\n".join(lines), parse_mode="HTML")
+    await safe_reply(message, "\n\n───────────────────────\n\n".join(sections), parse_mode="HTML")
 
 
 async def difficulty_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

@@ -7,7 +7,8 @@ import contextlib
 import hashlib
 import logging
 import re
-from typing import Optional
+import time
+from typing import Dict, Optional
 
 try:
     from telegram import Message, Poll, Update
@@ -29,13 +30,15 @@ except ImportError:
 
 from bot.config import GROUP_AUTO_PARSE_MCQS
 from bot.core.formatting import esc, safe_reply
-from bot.core.middleware import enforce_guards
+from bot.core.middleware import enforce_guards, is_admin_async
 from bot.database import (
-    DB,
+    fetch_random_quizzes,
     get_bot_config,
     get_group_settings,
+    load_session,
     resolve_user_lang,
     save_quiz,
+    upsert_known_chat,
 )
 from bot.handlers.commands import run_ai_flow, send_text_reply
 from bot.i18n.texts import get_text
@@ -64,6 +67,42 @@ from bot.utils.helpers import (
 from bot.utils.queue_manager import enqueue_mcq, enqueue_quiz_items
 
 logger = logging.getLogger(__name__)
+
+# Throttled chat metadata sync: chat_id -> last_monotonic
+_CHAT_UPSERT_TTL = 300.0
+_chat_upsert_cache: Dict[int, float] = {}
+
+
+async def _throttled_upsert_chat(chat: object) -> None:
+    if not chat:
+        return
+    chat_id = int(getattr(chat, "id", 0) or 0)
+    if not chat_id or chat_id > 0:
+        return
+    now = time.monotonic()
+    if len(_chat_upsert_cache) > 2000:
+        _chat_upsert_cache.clear()
+    if (now - _chat_upsert_cache.get(chat_id, 0.0)) < _CHAT_UPSERT_TTL:
+        return
+    _chat_upsert_cache[chat_id] = now
+    with contextlib.suppress(Exception):
+        await upsert_known_chat(
+            chat_id=chat_id,
+            title=resolve_chat_title(chat),
+            chat_type=str(getattr(chat, "type", "") or ""),
+            username=(getattr(chat, "username", "") or "").strip().lstrip("@"),
+            is_active=True,
+        )
+
+
+async def _is_group_admin(bot, chat_id: int, user_id: int) -> bool:
+    if await is_admin_async(user_id):
+        return True
+    try:
+        member = await bot.get_chat_member(chat_id, user_id)
+        return getattr(member, "status", "") in {"administrator", "creator"}
+    except Exception:
+        return False
 
 
 def message_targets_bot(message: Message, bot_id: int, bot_username: Optional[str]) -> bool:
@@ -147,6 +186,23 @@ async def handle_wizard_step(
         return
 
 
+async def handle_admin_media_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Capture private media messages (photo, video, audio, voice) for active Admin Broadcast Composer."""
+    message = update.effective_message
+    user = update.effective_user
+    chat = update.effective_chat
+    if not message or not user or not chat or chat.type != ChatType.PRIVATE:
+        return
+    if not await is_admin_async(user.id):
+        return
+    session = await load_session(f"admin_input:{user.id}")
+    if not session:
+        return
+    lang = await resolve_user_lang(user.id, getattr(user, "language_code", None), "")
+    from bot.handlers.admin import handle_admin_input_message
+    await handle_admin_input_message(update, context, session, lang)
+
+
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle normal incoming text messages and captions."""
     if update.channel_post:
@@ -168,6 +224,13 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     # Private chat flow
     if chat.type == ChatType.PRIVATE:
+        if user and await is_admin_async(user.id):
+            admin_session = await load_session(f"admin_input:{user.id}")
+            if admin_session:
+                from bot.handlers.admin import handle_admin_input_message
+                await handle_admin_input_message(update, context, admin_session, lang)
+                return
+
         if user:
             wizard = await get_wizard_async(user.id)
             if wizard and wizard.chat_id == chat.id:
@@ -175,6 +238,10 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 return
 
         btn_clean = raw_text.strip()
+        if btn_clean in {"🛡 لوحة الأدمن", "🛡 Admin Panel"}:
+            from bot.handlers.admin import admin_handler
+            await admin_handler(update, context)
+            return
         if btn_clean in {"✍️ إنشاء سؤال جديد", "✍️ Create Question"}:
             from bot.handlers.commands import create_handler
             await create_handler(update, context)
@@ -294,6 +361,18 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
 
     # Group / Supergroup flow
+    await _throttled_upsert_chat(chat)
+    group_cfg = await get_group_settings(
+        chat.id,
+        title=resolve_chat_title(chat),
+        chat_type=str(getattr(chat, "type", "group")),
+        username=(getattr(chat, "username", "") or "").strip().lstrip("@"),
+    )
+    if not group_cfg.get("enabled", True) and not (user and await is_admin_async(user.id)):
+        return
+    if group_cfg.get("admin_only") and user and not await _is_group_admin(context.bot, chat.id, user.id):
+        return
+
     bot_username = context.bot_data.get("bot_username")
     bot_id = context.bot_data.get("bot_id")
     if not bot_username or not bot_id:
@@ -306,10 +385,10 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     targeted = message_targets_bot(message, bot_id, bot_username)
     cleaned_text = remove_bot_mentions(raw_text, bot_username) if targeted else raw_text
     inline_request = detect_inline_ai_request(cleaned_text)
+    del_override = bool(group_cfg.get("auto_delete_source", False))
 
     if not targeted:
         global_auto_parse = (await get_bot_config("global_group_auto_parse", "true") or "true").strip().lower() in {"1", "true", "yes", "on"}
-        group_cfg = await get_group_settings(chat.id, title=resolve_chat_title(chat))
         auto_parse_enabled = GROUP_AUTO_PARSE_MCQS and global_auto_parse and group_cfg.get("auto_parse", True)
         if auto_parse_enabled and inline_request and user:
             await run_ai_flow(
@@ -331,6 +410,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 is_private=False,
                 notify_fail=True,
                 text_override=raw_text,
+                delete_source_override=del_override,
             )
             return
         return
@@ -355,16 +435,28 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         is_private=False,
         notify_fail=True,
         text_override=cleaned_text,
+        delete_source_override=del_override,
     )
 
 
 async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle uploaded quiz/study files (.txt, .md, .csv, .json, .gift, .docx)."""
-    message = update.effective_message
+    """Handle uploaded quiz/study files (.txt, .md, .csv, .json, .gift, .docx) in private, groups, and channels."""
+    message = update.effective_message or update.channel_post
     user = update.effective_user
-    chat = update.effective_chat
-    if not message or not message.document or not chat:
+    chat = update.effective_chat or (message.chat if message else None)
+    if not message or not getattr(message, "document", None) or not chat:
         return
+
+    is_channel = str(getattr(chat, "type", "") or "").lower() == "channel"
+
+    # Admin broadcast wizard captures arbitrary documents cleanly in private chat
+    if chat.type == ChatType.PRIVATE and user and await is_admin_async(user.id):
+        admin_session = await load_session(f"admin_input:{user.id}")
+        if admin_session and admin_session.get("action") == "broadcast_compose":
+            lang = await resolve_user_lang(user.id, getattr(user, "language_code", None), "")
+            from bot.handlers.admin import handle_admin_input_message
+            await handle_admin_input_message(update, context, admin_session, lang)
+            return
 
     doc = message.document
     filename = (doc.file_name or "").lower()
@@ -373,12 +465,28 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     lang = await resolve_user_lang(user.id, getattr(user, "language_code", None), "") if user else "ar"
-    if not await enforce_guards(update, context, lang=lang):
-        return
+    del_source = False
+    if is_channel:
+        await _throttled_upsert_chat(chat)
+        global_ch = (await get_bot_config("global_channel_auto_parse", "true") or "true").strip().lower() in {"1", "true", "yes", "on"}
+        ch_cfg = await get_group_settings(chat.id, title=resolve_chat_title(chat), chat_type="channel")
+        if not global_ch or not ch_cfg.get("enabled", True) or not ch_cfg.get("auto_parse", True):
+            return
+        del_source = bool(ch_cfg.get("auto_delete_source", True))
+    else:
+        if not await enforce_guards(update, context, lang=lang):
+            return
+        if chat.type in {ChatType.GROUP, ChatType.SUPERGROUP}:
+            await _throttled_upsert_chat(chat)
+            gcfg = await get_group_settings(chat.id, title=resolve_chat_title(chat), chat_type=str(chat.type))
+            if gcfg.get("admin_only") and user and not await _is_group_admin(context.bot, chat.id, user.id):
+                return
+            del_source = bool(gcfg.get("auto_delete_source", False))
 
     status_msg = None
-    with contextlib.suppress(Exception):
-        status_msg = await message.reply_text(get_text("document_parsing", lang, filename=doc.file_name or "file"))
+    if not is_channel:
+        with contextlib.suppress(Exception):
+            status_msg = await message.reply_text(get_text("document_parsing", lang, filename=doc.file_name or "file"))
 
     raw_bytes = await read_telegram_file_bytes(context.bot, doc.file_id)
     if not raw_bytes:
@@ -391,14 +499,14 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     caption = (message.caption or "").strip()
     inline_request = detect_inline_ai_request(caption) if caption else None
 
-    if inline_request and user and text_content:
+    if inline_request and text_content:
         if status_msg:
             with contextlib.suppress(Exception):
                 await status_msg.delete()
         await run_ai_flow(
             message=message,
             context=context,
-            owner_user_id=user.id,
+            owner_user_id=user.id if user else 0,
             lang=lang,
             mode=inline_request[0],
             payload=text_content,
@@ -414,9 +522,9 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             owner_user_id=user.id if user else 0,
             lang=lang,
             source_chat_id=chat.id,
-            source_chat_type=chat.type,
+            source_chat_type=str(chat.type),
             source_message_id=message.message_id,
-            delete_source=False,
+            delete_source=del_source,
         )
         if status_msg:
             with contextlib.suppress(Exception):
@@ -472,18 +580,50 @@ async def handle_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE
         return
 
     lang = infer_lang(None, text)
-    be = await DB.backend()
-    if be.dialect == "postgres":
-        await be.execute(
-            "INSERT INTO known_channels(chat_id, title) VALUES (?, ?) ON CONFLICT (chat_id) DO NOTHING",
-            (post.chat.id, resolve_chat_title(post.chat)),
-        )
-    else:
-        await be.execute(
-            "INSERT OR IGNORE INTO known_channels(chat_id, title) VALUES (?, ?)",
-            (post.chat.id, resolve_chat_title(post.chat)),
-        )
-    await be.commit()
+    await _throttled_upsert_chat(post.chat)
+    ch_cfg = await get_group_settings(
+        post.chat.id,
+        title=resolve_chat_title(post.chat),
+        chat_type="channel",
+        username=(getattr(post.chat, "username", "") or "").strip().lstrip("@"),
+    )
+    if not ch_cfg.get("enabled", True):
+        return
+
+    # Support channel trigger command: /quiz [count] [category]
+    stripped = text.strip()
+    m = re.match(r"^/(?:quiz|drop)(?:@[A-Za-z0-9_]+)?(?:\s+(.*))?$", stripped, re.I)
+    if m:
+        rest = (m.group(1) or "").strip()
+        parts = rest.split() if rest else []
+        count = 1
+        category = ""
+        if parts:
+            if parts[0].isdigit():
+                count = max(1, min(10, int(parts[0])))
+                category = " ".join(parts[1:]).strip()
+            else:
+                category = " ".join(parts).strip()
+        quizzes = await fetch_random_quizzes(limit=count, category=category)
+        if quizzes:
+            items = [(q["question"], q["options"], q["correct_option"], q.get("explanation", "")) for q in quizzes]
+            await enqueue_quiz_items(
+                target=post.chat.id,
+                quizzes=items,
+                context=context,
+                owner_user_id=0,
+                lang=ch_cfg.get("language") if ch_cfg.get("language") in {"ar", "en"} else lang,
+                source_chat_id=post.chat.id,
+                source_chat_type="channel",
+                source_message_id=post.message_id,
+                delete_source=True,
+                category=category,
+            )
+        return
+
+    global_ch = (await get_bot_config("global_channel_auto_parse", "true") or "true").strip().lower() in {"1", "true", "yes", "on"}
+    if not global_ch or not ch_cfg.get("auto_parse", True):
+        return
 
     inline_request = detect_inline_ai_request(text)
     if inline_request:
@@ -498,4 +638,12 @@ async def handle_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE
         )
         return
 
-    await enqueue_mcq(post, context, explicit_target=post.chat.id, owner_user_id=0, is_private=False, notify_fail=True)
+    await enqueue_mcq(
+        post,
+        context,
+        explicit_target=post.chat.id,
+        owner_user_id=0,
+        is_private=False,
+        notify_fail=False,
+        delete_source_override=bool(ch_cfg.get("auto_delete_source", True)),
+    )

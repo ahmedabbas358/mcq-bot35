@@ -130,7 +130,8 @@ async def handle_bank_callback(query: Any, user_id: int, lang: str, data: str) -
 
 
 async def _is_group_admin(bot: Any, chat_id: int, user_id: int) -> bool:
-    if is_admin(user_id):
+    from bot.core.middleware import is_admin_async
+    if await is_admin_async(user_id):
         return True
     try:
         member = await bot.get_chat_member(chat_id, user_id)
@@ -157,24 +158,102 @@ async def group_settings_handler(update: Update, context: ContextTypes.DEFAULT_T
         await safe_reply(msg, get_text("group_admin_only", lang))
         return
     title = resolve_chat_title(chat)
-    gcfg = await get_group_settings(chat.id, title=title)
+    gcfg = await get_group_settings(chat.id, title=title, chat_type=str(chat.type or "group"), username=getattr(chat, "username", "") or "")
     text = f"<b>{esc(get_text('group_settings_title', lang, title=title))}</b>"
     await safe_reply(msg, text, reply_markup=build_group_settings_keyboard(lang, gcfg), parse_mode="HTML")
 
 
 async def handle_group_callback(query: Any, chat: Any, user_id: int, lang: str, data: str, context: Any) -> bool:
-    """Handle grp:* callbacks for per-group settings."""
+    """Handle grp:* and grp_act:* callbacks for per-group settings and quick quiz drops."""
     if not chat:
         return False
+    if data in {"grp_act:drop1", "grp_act:drop5"}:
+        from bot.database import fetch_random_quizzes
+        from bot.handlers.groups import check_group_drop_cooldown
+        from bot.utils.queue_manager import enqueue_quiz_items
+        gcfg = await get_group_settings(chat.id, title=resolve_chat_title(chat), chat_type=str(getattr(chat, "type", "group")))
+        is_grp_adm = await _is_group_admin(context.bot, chat.id, user_id)
+        if gcfg.get("admin_only") and not is_grp_adm:
+            with contextlib.suppress(Exception):
+                await query.answer(get_text("group_admin_only", lang), show_alert=True)
+            return True
+        if not is_grp_adm:
+            allowed, wait_s = check_group_drop_cooldown(int(chat.id), int(gcfg.get("quiz_cooldown") or 0))
+            if not allowed:
+                with contextlib.suppress(Exception):
+                    await query.answer(f"⏳ انتظر {wait_s}ث قبل السؤال التالي" if lang == "ar" else f"⏳ Wait {wait_s}s before dropping again", show_alert=True)
+                return True
+        limit = 5 if data == "grp_act:drop5" else 1
+        qs = await fetch_random_quizzes(limit=limit)
+        if not qs:
+            with contextlib.suppress(Exception):
+                await query.answer(get_text("quiz_drop_empty", lang), show_alert=True)
+            return True
+        items = [(q["question"], q["options"], q["correct_option"], q.get("explanation", "")) for q in qs]
+        await enqueue_quiz_items(
+            target=chat.id,
+            quizzes=items,
+            context=context,
+            owner_user_id=user_id,
+            lang=lang,
+            source_chat_id=chat.id,
+            source_chat_type=str(getattr(chat, "type", "group")),
+        )
+        with contextlib.suppress(Exception):
+            await query.answer(f"🎯 تم نشر {len(items)} سؤال!" if lang == "ar" else f"🎯 Dropped {len(items)} quiz(zes)!", show_alert=False)
+        return True
+
+    if data == "grp_act:stats":
+        from bot.database import get_group_analytics
+        an = await get_group_analytics(int(chat.id))
+        msg_txt = (
+            f"📊 إحصائيات المجموعة: {an['total_sent']} منشور | {an['total_answers']} إجابة ({an['accuracy']}% دقة) | {an['unique_players']} مشارك"
+            if lang == "ar"
+            else f"📊 Group Stats: {an['total_sent']} sent | {an['total_answers']} answers ({an['accuracy']}%) | {an['unique_players']} players"
+        )
+        with contextlib.suppress(Exception):
+            await query.answer(msg_txt[:190], show_alert=True)
+        return True
+
     if not await _is_group_admin(context.bot, chat.id, user_id):
         with contextlib.suppress(Exception):
             await query.answer(get_text("group_admin_only", lang), show_alert=True)
         return True
 
     title = resolve_chat_title(chat)
-    gcfg = await get_group_settings(chat.id, title=title)
-    if data == "grp:toggle_autoparse":
+    gcfg = await get_group_settings(chat.id, title=title, chat_type=str(getattr(chat, "type", "group")))
+    if data == "grp:toggle_enabled":
+        gcfg = await update_group_settings(chat.id, title=title, enabled=not gcfg.get("enabled", True))
+    elif data == "grp:toggle_autoparse":
         gcfg = await update_group_settings(chat.id, title=title, auto_parse=not gcfg["auto_parse"])
+    elif data == "grp:toggle_delsrc":
+        gcfg = await update_group_settings(chat.id, title=title, auto_delete_source=not gcfg.get("auto_delete_source", False))
+    elif data == "grp:toggle_buttons":
+        gcfg = await update_group_settings(chat.id, title=title, show_buttons=not gcfg.get("show_buttons", True))
+    elif data == "grp:toggle_anon":
+        gcfg = await update_group_settings(chat.id, title=title, anonymous_polls=not gcfg.get("anonymous_polls", False))
+    elif data == "grp:cycle_timer":
+        timers = [0, 15, 30, 45, 60, 120]
+        cur_t = int(gcfg.get("poll_timer") or 0)
+        nxt_t = timers[(timers.index(cur_t) + 1) % len(timers)] if cur_t in timers else 30
+        gcfg = await update_group_settings(chat.id, title=title, poll_timer=nxt_t)
+    elif data == "grp:cycle_cooldown":
+        cds = [0, 30, 60, 300]
+        cur_c = int(gcfg.get("quiz_cooldown") or 0)
+        nxt_c = cds[(cds.index(cur_c) + 1) % len(cds)] if cur_c in cds else 30
+        gcfg = await update_group_settings(chat.id, title=title, quiz_cooldown=nxt_c)
+    elif data == "grp:reset_lb":
+        from bot.database import reset_group_scores
+        removed = await reset_group_scores(int(chat.id))
+        with contextlib.suppress(Exception):
+            await query.answer(f"🔄 تم تصفير {removed} سجل!" if lang == "ar" else f"🔄 Reset {removed} score(s)!", show_alert=True)
+        return True
+    elif data == "grp:toggle_protect":
+        gcfg = await update_group_settings(chat.id, title=title, protect_content=not gcfg.get("protect_content", False))
+    elif data == "grp:toggle_adminonly":
+        gcfg = await update_group_settings(chat.id, title=title, admin_only=not gcfg.get("admin_only", False))
+    elif data == "grp:toggle_welcome":
+        gcfg = await update_group_settings(chat.id, title=title, welcome_enabled=not gcfg.get("welcome_enabled", True))
     elif data == "grp:toggle_fun":
         gcfg = await update_group_settings(chat.id, title=title, fun_breaks=not gcfg["fun_breaks"])
     elif data == "grp:cycle_interval":

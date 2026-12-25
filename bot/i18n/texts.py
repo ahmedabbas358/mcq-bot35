@@ -477,6 +477,34 @@ TEXTS: Dict[str, Dict[str, str]] = {
     "webhook_synced": {
         "en": "Webhook synchronized successfully: {url}",
         "ar": "تمت مزامنة الويبهوك بنجاح: {url}"
+    },
+    "owner_only": {
+        "en": "This action is restricted to the bot owner only.",
+        "ar": "هذا الإجراء مخصص لمالك البوت فقط."
+    },
+    "forcesub_required": {
+        "en": "To use the bot, please subscribe to the official channel first, then press Verify:",
+        "ar": "لاستخدام البوت، يرجى الاشتراك في القناة الرسمية أولاً ثم الضغط على زر التحقق:"
+    },
+    "forcesub_verified": {
+        "en": "Subscription verified! Welcome aboard.",
+        "ar": "تم التحقق من اشتراكك بنجاح! أهلاً بك."
+    },
+    "group_paused": {
+        "en": "The bot is currently paused in this group by an administrator.",
+        "ar": "البوت متوقف مؤقتاً في هذه المجموعة من قِبل الإدارة."
+    },
+    "channel_not_found": {
+        "en": "Channel or group not found. Make sure the bot is added as an administrator.",
+        "ar": "لم يتم العثور على القناة أو المجموعة. تأكد من إضافة البوت كمشرف فيها."
+    },
+    "quiz_drop_empty": {
+        "en": "No quizzes available in the bank to drop right now.",
+        "ar": "لا توجد أسئلة متوفرة في البنك للنشر حالياً."
+    },
+    "backup_caption": {
+        "en": "Full JSON backup generated ({quizzes} quizzes, {chats} chats, {admins} co-admins).",
+        "ar": "نسخة احتياطية كاملة بصيغة JSON ({quizzes} سؤال، {chats} محادثة، {admins} مشرف إضافي)."
     }
 }
 

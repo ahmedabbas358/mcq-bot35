@@ -12,7 +12,7 @@ from typing import List, Optional, Set, Union
 
 Target = Union[int, str]
 
-BOT_VERSION = "3.0.0"
+BOT_VERSION = "4.1.0"
 
 
 def env_bool(name: str, default: str = "false") -> bool:
@@ -133,10 +133,8 @@ TURSO_AUTH_TOKEN = os.getenv("TURSO_AUTH_TOKEN", "").strip()
 
 # Admin, Security, Quotas & Rate Limits
 DEFAULT_OWNER_USER_ID = "1339627053"
-_raw_admin_ids = ",".join(
-    filter(None, [os.getenv("ADMIN_USER_IDS", ""), os.getenv("OWNER_USER_ID", "")])
-) or DEFAULT_OWNER_USER_ID
-ADMIN_USER_IDS: Set[int] = parse_admin_ids(_raw_admin_ids)
+OWNER_USER_IDS: Set[int] = parse_admin_ids(os.getenv("OWNER_USER_ID", "") or DEFAULT_OWNER_USER_ID)
+ADMIN_USER_IDS: Set[int] = OWNER_USER_IDS | parse_admin_ids(os.getenv("ADMIN_USER_IDS", ""))
 ADMIN_SECRET = os.getenv("ADMIN_SECRET", "").strip()
 CRON_SECRET = os.getenv("CRON_SECRET", "").strip()
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip()

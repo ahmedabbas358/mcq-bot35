@@ -271,6 +271,56 @@ async def _run_init_db() -> None:
         f"details TEXT DEFAULT '', "
         f"created_at {id_col})"
     )
+    await be.execute(
+        f"CREATE TABLE IF NOT EXISTS bot_admins("
+        f"user_id {id_col} PRIMARY KEY, "
+        f"added_by {id_col} DEFAULT 0, "
+        f"note TEXT DEFAULT '', "
+        f"created_at {id_col} DEFAULT 0)"
+    )
+    await be.execute(
+        f"CREATE TABLE IF NOT EXISTS published_polls("
+        f"poll_id TEXT PRIMARY KEY, "
+        f"quiz_id TEXT DEFAULT '', "
+        f"chat_id {id_col} DEFAULT 0, "
+        f"correct_option INTEGER DEFAULT 0, "
+        f"question TEXT DEFAULT '', "
+        f"created_at {id_col} DEFAULT 0)"
+    )
+    await be.execute(
+        f"CREATE TABLE IF NOT EXISTS group_scores("
+        f"chat_id {id_col}, "
+        f"user_id {id_col}, "
+        f"user_name TEXT DEFAULT '', "
+        f"correct INTEGER DEFAULT 0, "
+        f"total INTEGER DEFAULT 0, "
+        f"streak INTEGER DEFAULT 0, "
+        f"best_streak INTEGER DEFAULT 0, "
+        f"updated_at {id_col} DEFAULT 0, "
+        f"PRIMARY KEY (chat_id, user_id))"
+    )
+    await be.execute(
+        f"CREATE TABLE IF NOT EXISTS notification_templates("
+        f"tpl_id TEXT PRIMARY KEY, "
+        f"title TEXT, "
+        f"body TEXT, "
+        f"button_text TEXT DEFAULT '', "
+        f"button_url TEXT DEFAULT '', "
+        f"created_by {id_col} DEFAULT 0, "
+        f"updated_at {id_col} DEFAULT 0)"
+    )
+    await be.execute(
+        f"CREATE TABLE IF NOT EXISTS broadcast_history("
+        f"id {serial_pk}, "
+        f"sender_id {id_col} DEFAULT 0, "
+        f"audience TEXT DEFAULT '', "
+        f"preview TEXT DEFAULT '', "
+        f"total_targets INTEGER DEFAULT 0, "
+        f"sent_count INTEGER DEFAULT 0, "
+        f"failed_count INTEGER DEFAULT 0, "
+        f"pinned_count INTEGER DEFAULT 0, "
+        f"created_at {id_col} DEFAULT 0)"
+    )
 
     # Idempotent migrations for legacy databases
     migrations = [
@@ -297,6 +347,24 @@ async def _run_init_db() -> None:
         ("user_settings", "display_name", "TEXT DEFAULT ''"),
         ("user_settings", "username", "TEXT DEFAULT ''"),
         ("user_settings", "last_seen", f"{id_col} DEFAULT 0"),
+        ("known_channels", "chat_type", "TEXT DEFAULT ''"),
+        ("known_channels", "username", "TEXT DEFAULT ''"),
+        ("known_channels", "is_active", "INTEGER DEFAULT 1"),
+        ("known_channels", "updated_at", f"{id_col} DEFAULT 0"),
+        ("group_settings", "chat_type", "TEXT DEFAULT 'group'"),
+        ("group_settings", "username", "TEXT DEFAULT ''"),
+        ("group_settings", "enabled", "INTEGER DEFAULT 1"),
+        ("group_settings", "auto_delete_source", "INTEGER DEFAULT 0"),
+        ("group_settings", "show_buttons", "INTEGER DEFAULT 1"),
+        ("group_settings", "anonymous_polls", "INTEGER DEFAULT 0"),
+        ("group_settings", "poll_timer", "INTEGER DEFAULT 0"),
+        ("group_settings", "quiz_cooldown", "INTEGER DEFAULT 0"),
+        ("group_settings", "protect_content", "INTEGER DEFAULT 0"),
+        ("group_settings", "admin_only", "INTEGER DEFAULT 0"),
+        ("group_settings", "welcome_enabled", "INTEGER DEFAULT 1"),
+        ("group_settings", "signature", "TEXT DEFAULT ''"),
+        ("group_settings", "is_active", "INTEGER DEFAULT 1"),
+        ("bot_admins", "permissions", 'TEXT DEFAULT \'["users","chats","broadcast","bank","system"]\''),
     ]
     for table, col, defn in migrations:
         await ensure_column(be, table, col, defn)
@@ -310,6 +378,10 @@ async def _run_init_db() -> None:
         "CREATE INDEX IF NOT EXISTS idx_sessions_expires ON active_sessions(expires_at)",
         "CREATE INDEX IF NOT EXISTS idx_processed_updates_at ON processed_updates(processed_at)",
         "CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(created_at)",
+        "CREATE INDEX IF NOT EXISTS idx_published_polls_created ON published_polls(created_at)",
+        "CREATE INDEX IF NOT EXISTS idx_group_scores_chat_correct ON group_scores(chat_id, correct)",
+        "CREATE INDEX IF NOT EXISTS idx_group_settings_active ON group_settings(is_active, chat_type)",
+        "CREATE INDEX IF NOT EXISTS idx_broadcast_history_created ON broadcast_history(created_at)",
     ]
     for stmt in index_sqls:
         await be.execute(stmt)
@@ -862,6 +934,13 @@ async def get_all_bot_config() -> Dict[str, str]:
         "maintenance_reason": "",
         "global_ai_enabled": "true",
         "global_group_auto_parse": "true",
+        "global_channel_auto_parse": "true",
+        "global_protect_content": "false",
+        "force_sub_channel": "",
+        "notify_owner_new_chat": "true",
+        "custom_start_banner": "",
+        "custom_help_footer": "",
+        "default_signature": "",
         "ai_daily_quota": str(DEFAULT_AI_DAILY_QUOTA),
     }
     for row in rows:
@@ -947,41 +1026,363 @@ async def list_users(limit: int = 25, offset: int = 0) -> List[Dict[str, Any]]:
         "FROM user_settings us "
         "LEFT JOIN user_stats st ON us.user_id = st.user_id "
         "ORDER BY us.last_seen DESC, us.user_id DESC LIMIT ? OFFSET ?",
-        (max(1, min(100, int(limit))), max(0, int(offset))),
+        (max(1, min(500, int(limit))), max(0, int(offset))),
     )
 
+
+async def count_users() -> int:
+    """Return total tracked user count."""
+    be = await DB.backend()
+    row = await be.fetchone("SELECT COUNT(*) AS cnt FROM user_settings")
+    return int(row["cnt"]) if row else 0
+
+
+async def get_user_detail(user_id: int) -> Optional[Dict[str, Any]]:
+    """Fetch detailed profile and stats for a single user."""
+    be = await DB.backend()
+    row = await be.fetchone(
+        "SELECT us.user_id, us.display_name, us.username, us.preferred_language, "
+        "us.is_banned, us.is_vip, us.ai_enabled, us.difficulty, us.last_seen, "
+        "us.default_target, us.default_target_title, "
+        "COALESCE(st.sent, 0) AS sent "
+        "FROM user_settings us "
+        "LEFT JOIN user_stats st ON us.user_id = st.user_id "
+        "WHERE us.user_id=?",
+        (int(user_id),),
+    )
+    if not row:
+        return None
+    q_row = await be.fetchone("SELECT COUNT(*) AS cnt FROM quizzes WHERE user_id=?", (int(user_id),))
+    e_row = await be.fetchone(
+        "SELECT COUNT(*) AS cnt, COALESCE(AVG(percentage), 0) AS avg_pct FROM exam_results WHERE user_id=?",
+        (int(user_id),),
+    )
+    day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    ai_row = await be.fetchone("SELECT count FROM ai_usage_daily WHERE user_id=? AND day=?", (int(user_id), day))
+    detail = dict(row)
+    detail["quizzes_created"] = int(q_row["cnt"]) if q_row else 0
+    detail["exams_taken"] = int(e_row["cnt"]) if e_row else 0
+    detail["avg_exam_score"] = round(float(e_row["avg_pct"] or 0)) if e_row else 0
+    detail["ai_used_today"] = int(ai_row["count"]) if ai_row else 0
+    return detail
+
+
+async def search_users(query: str, limit: int = 15) -> List[Dict[str, Any]]:
+    """Search users by numeric ID, display name, or username."""
+    be = await DB.backend()
+    cleaned = (query or "").strip().lstrip("@")
+    if not cleaned:
+        return await list_users(limit=limit, offset=0)
+    if cleaned.lstrip("-").isdigit():
+        uid = int(cleaned)
+        return await be.fetchall(
+            "SELECT us.user_id, us.display_name, us.username, us.preferred_language, "
+            "us.is_banned, us.is_vip, us.ai_enabled, us.last_seen, "
+            "COALESCE(st.sent, 0) AS sent "
+            "FROM user_settings us "
+            "LEFT JOIN user_stats st ON us.user_id = st.user_id "
+            "WHERE us.user_id=? LIMIT ?",
+            (uid, max(1, min(50, int(limit)))),
+        )
+    pattern = f"%{cleaned}%"
+    return await be.fetchall(
+        "SELECT us.user_id, us.display_name, us.username, us.preferred_language, "
+        "us.is_banned, us.is_vip, us.ai_enabled, us.last_seen, "
+        "COALESCE(st.sent, 0) AS sent "
+        "FROM user_settings us "
+        "LEFT JOIN user_stats st ON us.user_id = st.user_id "
+        "WHERE LOWER(us.display_name) LIKE LOWER(?) OR LOWER(us.username) LIKE LOWER(?) "
+        "ORDER BY us.last_seen DESC LIMIT ?",
+        (pattern, pattern, max(1, min(50, int(limit)))),
+    )
+
+
+async def delete_user_quizzes(user_id: int) -> int:
+    """Delete all quizzes created by a specific user and return count removed."""
+    be = await DB.backend()
+    row = await be.fetchone("SELECT COUNT(*) AS cnt FROM quizzes WHERE user_id=?", (int(user_id),))
+    cnt = int(row["cnt"]) if row else 0
+    if cnt > 0:
+        await be.execute("DELETE FROM quizzes WHERE user_id=?", (int(user_id),))
+        await be.commit()
+    return cnt
+
+
+async def delete_quizzes_by_category(category: str) -> int:
+    """Delete all quizzes matching a category (case-insensitive) and return count removed."""
+    cleaned = (category or "").strip()
+    if not cleaned:
+        return 0
+    be = await DB.backend()
+    row = await be.fetchone("SELECT COUNT(*) AS cnt FROM quizzes WHERE LOWER(category)=LOWER(?)", (cleaned,))
+    cnt = int(row["cnt"]) if row else 0
+    if cnt > 0:
+        await be.execute("DELETE FROM quizzes WHERE LOWER(category)=LOWER(?)", (cleaned,))
+        await be.commit()
+    return cnt
+
+
+# ---------------- Dynamic Co-Admins & RBAC Management ---------------- #
+
+def _decode_perms(raw: Any) -> List[str]:
+    from bot.constants import ADMIN_PERMISSIONS
+    if isinstance(raw, (list, tuple, set)):
+        vals = [str(p) for p in raw if str(p) in ADMIN_PERMISSIONS]
+        return vals or list(ADMIN_PERMISSIONS)
+    text = str(raw or "").strip()
+    if not text:
+        return list(ADMIN_PERMISSIONS)
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, list):
+            vals = [str(p) for p in parsed if str(p) in ADMIN_PERMISSIONS]
+            return vals
+    except Exception:
+        pass
+    return list(ADMIN_PERMISSIONS)
+
+
+async def list_bot_admins() -> List[Dict[str, Any]]:
+    """Return all dynamically assigned co-admins with decoded permissions."""
+    be = await DB.backend()
+    rows = await be.fetchall(
+        "SELECT user_id, added_by, note, permissions, created_at FROM bot_admins ORDER BY created_at DESC"
+    )
+    out: List[Dict[str, Any]] = []
+    for r in rows:
+        item = dict(r)
+        item["permissions"] = _decode_perms(r.get("permissions"))
+        out.append(item)
+    return out
+
+
+async def add_bot_admin(
+    user_id: int,
+    added_by: int = 0,
+    note: str = "",
+    permissions: Optional[List[str]] = None,
+) -> None:
+    """Add or update a dynamic co-admin with optional granular permission list."""
+    from bot.constants import ADMIN_PERMISSIONS
+    be = await DB.backend()
+    now = int(time.time())
+    if permissions is None:
+        valid_perms = list(ADMIN_PERMISSIONS)
+    else:
+        valid_perms = [str(p) for p in permissions if str(p) in ADMIN_PERMISSIONS]
+    encoded_perms = json.dumps(valid_perms)
+    if be.dialect == "postgres":
+        await be.execute(
+            "INSERT INTO bot_admins(user_id, added_by, note, permissions, created_at) VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT (user_id) DO UPDATE SET added_by=EXCLUDED.added_by, note=EXCLUDED.note, permissions=EXCLUDED.permissions",
+            (int(user_id), int(added_by or 0), str(note or "")[:120], encoded_perms, now),
+        )
+    else:
+        await be.execute(
+            "INSERT OR REPLACE INTO bot_admins(user_id, added_by, note, permissions, created_at) VALUES (?, ?, ?, ?, ?)",
+            (int(user_id), int(added_by or 0), str(note or "")[:120], encoded_perms, now),
+        )
+    await be.commit()
+
+
+async def get_bot_admin_permissions(user_id: int) -> Optional[set]:
+    """Return permission set for a dynamic co-admin, or None if not in bot_admins."""
+    be = await DB.backend()
+    row = await be.fetchone("SELECT permissions FROM bot_admins WHERE user_id=?", (int(user_id),))
+    if not row:
+        return None
+    return set(_decode_perms(row.get("permissions")))
+
+
+async def set_bot_admin_permissions(user_id: int, permissions: List[str]) -> set:
+    """Update delegated permissions for an existing co-admin."""
+    from bot.constants import ADMIN_PERMISSIONS
+    valid_perms = [str(p) for p in permissions if str(p) in ADMIN_PERMISSIONS]
+    encoded = json.dumps(valid_perms)
+    be = await DB.backend()
+    await be.execute("UPDATE bot_admins SET permissions=? WHERE user_id=?", (encoded, int(user_id)))
+    await be.commit()
+    return set(valid_perms)
+
+
+async def remove_bot_admin(user_id: int) -> bool:
+    """Remove a dynamic co-admin and return True if removed."""
+    be = await DB.backend()
+    row = await be.fetchone("SELECT user_id FROM bot_admins WHERE user_id=?", (int(user_id),))
+    if not row:
+        return False
+    await be.execute("DELETE FROM bot_admins WHERE user_id=?", (int(user_id),))
+    await be.commit()
+    return True
+
+
+async def list_active_users_24h(limit: int = 500) -> List[Dict[str, Any]]:
+    """Return users active within the last 24 hours."""
+    be = await DB.backend()
+    day_ago = int(time.time()) - 86400
+    return await be.fetchall(
+        "SELECT user_id, display_name, username, is_banned, is_vip, last_seen "
+        "FROM user_settings WHERE last_seen >= ? ORDER BY last_seen DESC LIMIT ?",
+        (day_ago, max(1, min(1000, int(limit)))),
+    )
+
+
+# ---------------- Chat Directory (Groups & Channels) ---------------- #
 
 async def list_known_channels(limit: int = 30) -> List[Dict[str, Any]]:
     """List known channels and groups with publish counts."""
     be = await DB.backend()
     return await be.fetchall(
-        "SELECT kc.chat_id, kc.title, COALESCE(cs.sent, 0) AS sent "
+        "SELECT kc.chat_id, kc.title, kc.chat_type, kc.username, kc.is_active, "
+        "COALESCE(cs.sent, 0) AS sent "
         "FROM known_channels kc "
         "LEFT JOIN channel_stats cs ON kc.chat_id = cs.chat_id "
         "ORDER BY sent DESC LIMIT ?",
-        (max(1, min(100, int(limit))),),
+        (max(1, min(200, int(limit))),),
     )
 
 
-# ---------------- Per-Group Settings ---------------- #
-
-async def get_group_settings(chat_id: int, title: str = "") -> Dict[str, Any]:
-    """Fetch per-group settings, creating defaults if missing."""
+async def upsert_known_chat(
+    chat_id: int,
+    title: str = "",
+    chat_type: str = "",
+    username: str = "",
+    is_active: bool = True,
+) -> None:
+    """Register or refresh metadata for a group, supergroup, or channel."""
     be = await DB.backend()
+    now = int(time.time())
+    safe_title = (title or "").strip()[:120]
+    safe_type = (chat_type or "").strip().lower()[:32]
+    safe_user = (username or "").strip().lstrip("@")[:64]
+    active_val = 1 if is_active else 0
+
+    if be.dialect == "postgres":
+        await be.execute(
+            "INSERT INTO known_channels(chat_id, title, chat_type, username, is_active, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT (chat_id) DO UPDATE SET "
+            "title=COALESCE(NULLIF(EXCLUDED.title, ''), known_channels.title), "
+            "chat_type=COALESCE(NULLIF(EXCLUDED.chat_type, ''), known_channels.chat_type), "
+            "username=COALESCE(NULLIF(EXCLUDED.username, ''), known_channels.username), "
+            "is_active=EXCLUDED.is_active, "
+            "updated_at=EXCLUDED.updated_at",
+            (int(chat_id), safe_title, safe_type, safe_user, active_val, now),
+        )
+    else:
+        await be.execute(
+            "INSERT INTO known_channels(chat_id, title, chat_type, username, is_active, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(chat_id) DO UPDATE SET "
+            "title=COALESCE(NULLIF(excluded.title, ''), known_channels.title), "
+            "chat_type=COALESCE(NULLIF(excluded.chat_type, ''), known_channels.chat_type), "
+            "username=COALESCE(NULLIF(excluded.username, ''), known_channels.username), "
+            "is_active=excluded.is_active, "
+            "updated_at=excluded.updated_at",
+            (int(chat_id), safe_title, safe_type, safe_user, active_val, now),
+        )
+    await be.commit()
+
+
+async def mark_chat_inactive(chat_id: int) -> None:
+    """Mark a group or channel inactive after the bot is removed/kicked."""
+    be = await DB.backend()
+    now = int(time.time())
+    await be.execute(
+        "UPDATE known_channels SET is_active=0, updated_at=? WHERE chat_id=?",
+        (now, int(chat_id)),
+    )
+    await be.execute(
+        "UPDATE group_settings SET is_active=0, updated_at=? WHERE chat_id=?",
+        (now, int(chat_id)),
+    )
+    await be.commit()
+
+
+async def list_managed_chats(
+    chat_type_filter: str = "",
+    active_only: bool = False,
+    limit: int = 25,
+    offset: int = 0,
+) -> Tuple[List[Dict[str, Any]], int]:
+    """List groups and/or channels with joined stats and pagination."""
+    be = await DB.backend()
+    clauses: List[str] = []
+    params: List[Any] = []
+    flt = (chat_type_filter or "").strip().lower()
+    if flt == "channel":
+        clauses.append("LOWER(COALESCE(NULLIF(kc.chat_type, ''), gs.chat_type, '')) = 'channel'")
+    elif flt == "group":
+        clauses.append("LOWER(COALESCE(NULLIF(kc.chat_type, ''), gs.chat_type, 'group')) IN ('group', 'supergroup', '')")
+    if active_only:
+        clauses.append("COALESCE(kc.is_active, 1) = 1")
+
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    count_row = await be.fetchone(
+        f"SELECT COUNT(*) AS cnt FROM known_channels kc "
+        f"LEFT JOIN group_settings gs ON kc.chat_id = gs.chat_id {where_sql}",
+        tuple(params),
+    )
+    total = int(count_row["cnt"]) if count_row else 0
+    lim = max(1, min(200, int(limit)))
+    off = max(0, int(offset))
+    rows = await be.fetchall(
+        f"SELECT kc.chat_id, "
+        f"COALESCE(NULLIF(kc.title, ''), gs.title, '') AS title, "
+        f"COALESCE(NULLIF(kc.chat_type, ''), gs.chat_type, 'group') AS chat_type, "
+        f"COALESCE(NULLIF(kc.username, ''), gs.username, '') AS username, "
+        f"COALESCE(kc.is_active, 1) AS is_active, "
+        f"COALESCE(gs.enabled, 1) AS enabled, "
+        f"COALESCE(cs.sent, 0) AS sent "
+        f"FROM known_channels kc "
+        f"LEFT JOIN group_settings gs ON kc.chat_id = gs.chat_id "
+        f"LEFT JOIN channel_stats cs ON kc.chat_id = cs.chat_id "
+        f"{where_sql} "
+        f"ORDER BY is_active DESC, sent DESC, kc.chat_id DESC LIMIT ? OFFSET ?",
+        tuple(params + [lim, off]),
+    )
+    return rows, total
+
+
+# ---------------- Per-Group & Per-Channel Settings ---------------- #
+
+async def get_group_settings(
+    chat_id: int,
+    title: str = "",
+    chat_type: str = "",
+    username: str = "",
+) -> Dict[str, Any]:
+    """Fetch per-group or per-channel settings, creating smart defaults if missing."""
+    be = await DB.backend()
+    norm_type = (chat_type or "").strip().lower()
+    is_channel = norm_type == "channel"
     row = await be.fetchone("SELECT * FROM group_settings WHERE chat_id=?", (chat_id,))
     if row is None:
         now = int(time.time())
+        def_type = norm_type or "group"
+        def_show_buttons = 0 if is_channel else 1
+        def_anon = 1 if is_channel else 0
+        def_del_src = 1 if is_channel else 0
+        def_welcome = 0 if is_channel else 1
+        safe_user = (username or "").strip().lstrip("@")[:64]
         if be.dialect == "postgres":
             await be.execute(
-                "INSERT INTO group_settings(chat_id, title, auto_parse, fun_breaks, fun_interval, fun_style, language, updated_at) "
-                "VALUES (?, ?, 1, 0, 6, 'mixed', 'auto', ?) ON CONFLICT (chat_id) DO NOTHING",
-                (chat_id, title[:120], now),
+                "INSERT INTO group_settings("
+                "chat_id, title, chat_type, username, enabled, auto_parse, auto_delete_source, "
+                "show_buttons, anonymous_polls, poll_timer, protect_content, admin_only, welcome_enabled, "
+                "signature, fun_breaks, fun_interval, fun_style, language, is_active, updated_at"
+                ") VALUES (?, ?, ?, ?, 1, 1, ?, ?, ?, 0, 0, 0, ?, '', 0, 6, 'mixed', 'auto', 1, ?) "
+                "ON CONFLICT (chat_id) DO NOTHING",
+                (chat_id, title[:120], def_type, safe_user, def_del_src, def_show_buttons, def_anon, def_welcome, now),
             )
         else:
             await be.execute(
-                "INSERT OR IGNORE INTO group_settings(chat_id, title, auto_parse, fun_breaks, fun_interval, fun_style, language, updated_at) "
-                "VALUES (?, ?, 1, 0, 6, 'mixed', 'auto', ?)",
-                (chat_id, title[:120], now),
+                "INSERT OR IGNORE INTO group_settings("
+                "chat_id, title, chat_type, username, enabled, auto_parse, auto_delete_source, "
+                "show_buttons, anonymous_polls, poll_timer, protect_content, admin_only, welcome_enabled, "
+                "signature, fun_breaks, fun_interval, fun_style, language, is_active, updated_at"
+                ") VALUES (?, ?, ?, ?, 1, 1, ?, ?, ?, 0, 0, 0, ?, '', 0, 6, 'mixed', 'auto', 1, ?)",
+                (chat_id, title[:120], def_type, safe_user, def_del_src, def_show_buttons, def_anon, def_welcome, now),
             )
         await be.commit()
         row = await be.fetchone("SELECT * FROM group_settings WHERE chat_id=?", (chat_id,))
@@ -989,30 +1390,61 @@ async def get_group_settings(chat_id: int, title: str = "") -> Dict[str, Any]:
         return {
             "chat_id": chat_id,
             "title": title,
+            "chat_type": norm_type or "group",
+            "username": (username or "").strip().lstrip("@"),
+            "enabled": True,
             "auto_parse": True,
+            "auto_delete_source": is_channel,
+            "show_buttons": not is_channel,
+            "anonymous_polls": is_channel,
+            "poll_timer": 0,
+            "quiz_cooldown": 0,
+            "protect_content": False,
+            "admin_only": False,
+            "welcome_enabled": not is_channel,
+            "signature": "",
             "fun_breaks": False,
             "fun_interval": 6,
             "fun_style": "mixed",
             "language": "auto",
+            "is_active": True,
         }
     return {
         "chat_id": int(row["chat_id"]),
         "title": row.get("title") or title,
-        "auto_parse": bool(row.get("auto_parse", 1)),
-        "fun_breaks": bool(row.get("fun_breaks", 0)),
+        "chat_type": (row.get("chat_type") or norm_type or "group").strip().lower(),
+        "username": (row.get("username") or username or "").strip().lstrip("@"),
+        "enabled": bool(row.get("enabled", 1) if row.get("enabled") is not None else 1),
+        "auto_parse": bool(row.get("auto_parse", 1) if row.get("auto_parse") is not None else 1),
+        "auto_delete_source": bool(row.get("auto_delete_source", 0) or 0),
+        "show_buttons": bool(row.get("show_buttons", 1) if row.get("show_buttons") is not None else 1),
+        "anonymous_polls": bool(row.get("anonymous_polls", 0) or 0),
+        "poll_timer": max(0, min(600, int(row.get("poll_timer") or 0))),
+        "quiz_cooldown": max(0, min(3600, int(row.get("quiz_cooldown") or 0))),
+        "protect_content": bool(row.get("protect_content", 0) or 0),
+        "admin_only": bool(row.get("admin_only", 0) or 0),
+        "welcome_enabled": bool(row.get("welcome_enabled", 1) if row.get("welcome_enabled") is not None else 1),
+        "signature": (row.get("signature") or "").strip(),
+        "fun_breaks": bool(row.get("fun_breaks", 0) or 0),
         "fun_interval": max(1, min(30, int(row.get("fun_interval") or 6))),
         "fun_style": row.get("fun_style") or "mixed",
         "language": row.get("language") or "auto",
+        "is_active": bool(row.get("is_active", 1) if row.get("is_active") is not None else 1),
     }
 
 
 async def update_group_settings(chat_id: int, **kwargs: Any) -> Dict[str, Any]:
-    """Update allowlisted per-group settings safely."""
+    """Update allowlisted per-group or per-channel settings safely."""
     for key in kwargs:
         if key not in GROUP_SETTINGS_ALLOWED_COLUMNS:
             raise ValueError(f"Disallowed group_settings column: {key}")
 
-    await get_group_settings(chat_id)
+    await get_group_settings(
+        chat_id,
+        title=str(kwargs.get("title") or ""),
+        chat_type=str(kwargs.get("chat_type") or ""),
+        username=str(kwargs.get("username") or ""),
+    )
     fields: List[str] = ["updated_at=?"]
     values: List[Any] = [int(time.time())]
     for key, value in kwargs.items():
@@ -1025,6 +1457,308 @@ async def update_group_settings(chat_id: int, **kwargs: Any) -> Dict[str, Any]:
     await be.execute(f"UPDATE group_settings SET {', '.join(fields)} WHERE chat_id=?", tuple(values))
     await be.commit()
     return await get_group_settings(chat_id)
+
+
+# ---------------- Live Group Poll Scoring & Analytics ---------------- #
+
+async def register_published_poll(
+    poll_id: str,
+    quiz_id: str,
+    chat_id: int,
+    correct_option: int,
+    question: str = "",
+) -> None:
+    """Track a non-anonymous native quiz poll so PollAnswer updates can score group members."""
+    if not poll_id:
+        return
+    be = await DB.backend()
+    now = int(time.time())
+    if be.dialect == "postgres":
+        await be.execute(
+            "INSERT INTO published_polls(poll_id, quiz_id, chat_id, correct_option, question, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (poll_id) DO NOTHING",
+            (str(poll_id), str(quiz_id or ""), int(chat_id), int(correct_option), str(question or "")[:300], now),
+        )
+    else:
+        await be.execute(
+            "INSERT OR IGNORE INTO published_polls(poll_id, quiz_id, chat_id, correct_option, question, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (str(poll_id), str(quiz_id or ""), int(chat_id), int(correct_option), str(question or "")[:300], now),
+        )
+    await be.commit()
+
+
+async def record_poll_answer(
+    poll_id: str,
+    user_id: int,
+    user_name: str,
+    chosen_option: int,
+) -> Dict[str, Any]:
+    """Score a Telegram PollAnswer against published_polls and update group_scores + streaks."""
+    if not poll_id or not user_id:
+        return {"tracked": False}
+    be = await DB.backend()
+    poll_row = await be.fetchone(
+        "SELECT chat_id, correct_option, quiz_id FROM published_polls WHERE poll_id=?",
+        (str(poll_id),),
+    )
+    if not poll_row:
+        return {"tracked": False}
+    chat_id = int(poll_row["chat_id"])
+    correct_option = int(poll_row["correct_option"])
+    is_correct = int(chosen_option) == correct_option
+    safe_name = (user_name or f"User_{user_id}").strip()[:100]
+    now = int(time.time())
+
+    score_row = await be.fetchone(
+        "SELECT correct, total, streak, best_streak FROM group_scores WHERE chat_id=? AND user_id=?",
+        (chat_id, int(user_id)),
+    )
+    if score_row:
+        new_correct = int(score_row["correct"] or 0) + (1 if is_correct else 0)
+        new_total = int(score_row["total"] or 0) + 1
+        new_streak = (int(score_row["streak"] or 0) + 1) if is_correct else 0
+        new_best = max(int(score_row["best_streak"] or 0), new_streak)
+        await be.execute(
+            "UPDATE group_scores SET user_name=?, correct=?, total=?, streak=?, best_streak=?, updated_at=? "
+            "WHERE chat_id=? AND user_id=?",
+            (safe_name, new_correct, new_total, new_streak, new_best, now, chat_id, int(user_id)),
+        )
+    else:
+        new_correct = 1 if is_correct else 0
+        new_total = 1
+        new_streak = 1 if is_correct else 0
+        new_best = new_streak
+        await be.execute(
+            "INSERT INTO group_scores(chat_id, user_id, user_name, correct, total, streak, best_streak, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (chat_id, int(user_id), safe_name, new_correct, new_total, new_streak, new_best, now),
+        )
+    await be.commit()
+    return {
+        "tracked": True,
+        "chat_id": chat_id,
+        "is_correct": is_correct,
+        "correct": new_correct,
+        "total": new_total,
+        "streak": new_streak,
+        "best_streak": new_best,
+    }
+
+
+async def fetch_group_poll_leaderboard(chat_id: int, limit: int = 15) -> List[Dict[str, Any]]:
+    """Fetch live group poll leaderboard ordered by correct answers, accuracy, and best streak."""
+    be = await DB.backend()
+    rows = await be.fetchall(
+        "SELECT user_id, user_name, correct, total, streak, best_streak, updated_at "
+        "FROM group_scores WHERE chat_id=? "
+        "ORDER BY correct DESC, best_streak DESC, total ASC, updated_at DESC LIMIT ?",
+        (int(chat_id), max(1, min(50, int(limit)))),
+    )
+    results: List[Dict[str, Any]] = []
+    for r in rows:
+        tot = int(r.get("total") or 0)
+        cor = int(r.get("correct") or 0)
+        acc = round((cor / tot) * 100) if tot > 0 else 0
+        item = dict(r)
+        item["accuracy"] = acc
+        results.append(item)
+    return results
+
+
+async def get_group_analytics(chat_id: int) -> Dict[str, Any]:
+    """Return aggregate live analytics for a group or channel."""
+    be = await DB.backend()
+    p_row = await be.fetchone("SELECT COUNT(*) AS cnt FROM published_polls WHERE chat_id=?", (int(chat_id),))
+    s_row = await be.fetchone(
+        "SELECT COALESCE(SUM(total), 0) AS answers, COALESCE(SUM(correct), 0) AS correct, "
+        "COUNT(*) AS players FROM group_scores WHERE chat_id=?",
+        (int(chat_id),),
+    )
+    c_row = await be.fetchone("SELECT sent FROM channel_stats WHERE chat_id=?", (int(chat_id),))
+    answers = int(s_row["answers"] or 0) if s_row else 0
+    correct = int(s_row["correct"] or 0) if s_row else 0
+    return {
+        "chat_id": int(chat_id),
+        "total_sent": int(c_row["sent"] or 0) if c_row else 0,
+        "tracked_polls": int(p_row["cnt"] or 0) if p_row else 0,
+        "total_answers": answers,
+        "total_correct": correct,
+        "accuracy": round((correct / answers) * 100) if answers > 0 else 0,
+        "unique_players": int(s_row["players"] or 0) if s_row else 0,
+        "settings": await get_group_settings(chat_id),
+    }
+
+
+async def reset_group_scores(chat_id: int) -> int:
+    """Reset live poll scores for a group and return removed row count."""
+    be = await DB.backend()
+    row = await be.fetchone("SELECT COUNT(*) AS cnt FROM group_scores WHERE chat_id=?", (int(chat_id),))
+    cnt = int(row["cnt"]) if row else 0
+    if cnt > 0:
+        await be.execute("DELETE FROM group_scores WHERE chat_id=?", (int(chat_id),))
+        await be.commit()
+    return cnt
+
+
+# ---------------- Notification Templates & Broadcast History ---------------- #
+
+async def list_notification_templates() -> List[Dict[str, Any]]:
+    """List custom notification templates stored in DB."""
+    be = await DB.backend()
+    return await be.fetchall(
+        "SELECT tpl_id, title, body, button_text, button_url, created_by, updated_at "
+        "FROM notification_templates ORDER BY updated_at DESC"
+    )
+
+
+async def get_notification_template(tpl_id: str) -> Optional[Dict[str, Any]]:
+    """Fetch a single custom notification template by ID."""
+    be = await DB.backend()
+    return await be.fetchone(
+        "SELECT tpl_id, title, body, button_text, button_url, created_by, updated_at "
+        "FROM notification_templates WHERE tpl_id=?",
+        (str(tpl_id).strip(),),
+    )
+
+
+async def save_notification_template(
+    tpl_id: str,
+    title: str,
+    body: str,
+    button_text: str = "",
+    button_url: str = "",
+    created_by: int = 0,
+) -> None:
+    """Create or update a custom notification template."""
+    be = await DB.backend()
+    now = int(time.time())
+    safe_id = str(tpl_id).strip()[:32]
+    if be.dialect == "postgres":
+        await be.execute(
+            "INSERT INTO notification_templates(tpl_id, title, body, button_text, button_url, created_by, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT (tpl_id) DO UPDATE SET title=EXCLUDED.title, body=EXCLUDED.body, "
+            "button_text=EXCLUDED.button_text, button_url=EXCLUDED.button_url, updated_at=EXCLUDED.updated_at",
+            (safe_id, title.strip()[:80], body.strip()[:3500], button_text.strip()[:64], button_url.strip()[:300], int(created_by or 0), now),
+        )
+    else:
+        await be.execute(
+            "INSERT OR REPLACE INTO notification_templates(tpl_id, title, body, button_text, button_url, created_by, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (safe_id, title.strip()[:80], body.strip()[:3500], button_text.strip()[:64], button_url.strip()[:300], int(created_by or 0), now),
+        )
+    await be.commit()
+
+
+async def delete_notification_template(tpl_id: str) -> bool:
+    """Delete a custom notification template by ID."""
+    be = await DB.backend()
+    row = await be.fetchone("SELECT tpl_id FROM notification_templates WHERE tpl_id=?", (str(tpl_id).strip(),))
+    if not row:
+        return False
+    await be.execute("DELETE FROM notification_templates WHERE tpl_id=?", (str(tpl_id).strip(),))
+    await be.commit()
+    return True
+
+
+async def record_broadcast_history(
+    sender_id: int,
+    audience: str,
+    preview: str,
+    total_targets: int,
+    sent_count: int,
+    failed_count: int,
+    pinned_count: int = 0,
+) -> None:
+    """Record a completed broadcast dispatch into broadcast_history."""
+    be = await DB.backend()
+    await be.execute(
+        "INSERT INTO broadcast_history(sender_id, audience, preview, total_targets, sent_count, failed_count, pinned_count, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            int(sender_id or 0),
+            str(audience or "")[:32],
+            str(preview or "")[:160],
+            int(total_targets or 0),
+            int(sent_count or 0),
+            int(failed_count or 0),
+            int(pinned_count or 0),
+            int(time.time()),
+        ),
+    )
+    await be.commit()
+
+
+async def fetch_broadcast_history(limit: int = 15) -> List[Dict[str, Any]]:
+    """Return latest broadcast dispatch records."""
+    be = await DB.backend()
+    return await be.fetchall(
+        "SELECT id, sender_id, audience, preview, total_targets, sent_count, failed_count, pinned_count, created_at "
+        "FROM broadcast_history ORDER BY id DESC LIMIT ?",
+        (max(1, min(50, int(limit))),),
+    )
+
+
+async def get_detailed_analytics() -> Dict[str, Any]:
+    """Return deep admin analytics across users, exams, categories, chats, and broadcasts."""
+    be = await DB.backend()
+    ov = await get_admin_overview()
+    week_ago = int(time.time()) - (7 * 86400)
+
+    r_7d = await be.fetchone("SELECT COUNT(*) AS cnt FROM user_settings WHERE last_seen >= ?", (week_ago,))
+    r_avg = await be.fetchone("SELECT COALESCE(AVG(percentage), 0) AS avg_pct FROM exam_results")
+    r_bc = await be.fetchone("SELECT COUNT(*) AS cnt FROM broadcast_history")
+    top_cats = await list_categories(user_id=None, limit=5)
+    top_users = await be.fetchall(
+        "SELECT us.user_id, us.display_name, us.username, COALESCE(st.sent, 0) AS sent "
+        "FROM user_settings us LEFT JOIN user_stats st ON us.user_id = st.user_id "
+        "ORDER BY sent DESC LIMIT 5"
+    )
+    top_chats, _ = await list_managed_chats(active_only=True, limit=5, offset=0)
+
+    data = dict(ov)
+    data["active_7d"] = int(r_7d["cnt"]) if r_7d else 0
+    data["avg_exam_score"] = round(float(r_avg["avg_pct"] or 0)) if r_avg else 0
+    data["total_broadcasts"] = int(r_bc["cnt"]) if r_bc else 0
+    data["top_categories"] = top_cats
+    data["top_users"] = top_users
+    data["top_chats"] = top_chats
+    return data
+
+
+# ---------------- Full Non-Secret JSON Backup ---------------- #
+
+async def export_full_backup_dict() -> Dict[str, Any]:
+    """Build a complete JSON-serializable backup dictionary (zero secrets/tokens)."""
+    from bot.config import BOT_VERSION
+
+    be = await DB.backend()
+    quizzes = await be.fetchall(
+        "SELECT quiz_id, question, options, correct_option, explanation, category, difficulty, times_used, user_id, created_at "
+        "FROM quizzes ORDER BY created_at DESC"
+    )
+    groups = await be.fetchall("SELECT * FROM group_settings ORDER BY chat_id")
+    admins = await list_bot_admins()
+    templates = await list_notification_templates()
+    cfg = await get_all_bot_config()
+    overview = await get_admin_overview()
+    return {
+        "version": BOT_VERSION,
+        "exported_at": datetime.now(timezone.utc).isoformat(),
+        "summary": {
+            "total_users": overview["total_users"],
+            "total_quizzes": len(quizzes),
+            "total_chats": len(groups),
+            "dynamic_admins": len(admins),
+            "custom_templates": len(templates),
+        },
+        "bot_config": cfg,
+        "bot_admins": admins,
+        "notification_templates": templates,
+        "group_settings": groups,
+        "quizzes": [_quiz_row_to_dict(q) for q in quizzes],
+    }
 
 
 # ---------------- Observability, Audit Logs & Cleanup ---------------- #
@@ -1061,6 +1795,16 @@ async def get_admin_overview() -> Dict[str, Any]:
         row = await be.fetchone(sql, params)
         return int(list(row.values())[0]) if row else 0
 
+    cfg = await get_all_bot_config()
+    total_channels_only = await _count(
+        "SELECT COUNT(*) FROM known_channels WHERE LOWER(chat_type) = 'channel'"
+    )
+    total_groups_only = await _count(
+        "SELECT COUNT(*) FROM known_channels WHERE LOWER(COALESCE(chat_type, 'group')) IN ('group', 'supergroup', '')"
+    )
+    active_chats = await _count(
+        "SELECT COUNT(*) FROM known_channels WHERE COALESCE(is_active, 1) = 1"
+    )
     return {
         "total_users": await _count("SELECT COUNT(*) FROM user_settings"),
         "active_24h": await _count("SELECT COUNT(*) FROM user_settings WHERE last_seen >= ?", (day_ago,)),
@@ -1068,26 +1812,34 @@ async def get_admin_overview() -> Dict[str, Any]:
         "vip_users": await _count("SELECT COUNT(*) FROM user_settings WHERE is_vip = 1"),
         "total_quizzes": await _count("SELECT COUNT(*) FROM quizzes"),
         "total_exams": await _count("SELECT COUNT(*) FROM exam_results"),
-        "total_channels": await _count("SELECT COUNT(*) FROM known_channels"),
+        "total_channels": total_channels_only + total_groups_only,
+        "total_channels_only": total_channels_only,
+        "total_groups": total_groups_only,
+        "active_chats": active_chats,
+        "total_poll_answers": await _count("SELECT COALESCE(SUM(total), 0) FROM group_scores"),
+        "dynamic_admins": await _count("SELECT COUNT(*) FROM bot_admins"),
+        "force_sub_channel": cfg.get("force_sub_channel", ""),
         "total_published": await _count("SELECT COALESCE(SUM(sent), 0) FROM target_stats"),
         "active_sessions": await _count("SELECT COUNT(*) FROM active_sessions WHERE expires_at > ?", (now,)),
         "db_backend": be.backend_name,
         "db_persistent": be.is_persistent,
-        "config": await get_all_bot_config(),
+        "config": cfg,
     }
 
 
 async def run_maintenance_cleanup(quiz_retention_days: int = 90) -> Dict[str, Any]:
-    """Prune expired sessions, old processed update IDs, stale audit logs, and old quizzes."""
+    """Prune expired sessions, old processed update IDs, stale audit logs, published polls, and old quizzes."""
     be = await DB.backend()
     now = int(time.time())
     quiz_cutoff = now - (max(1, int(quiz_retention_days)) * 86400)
     updates_cutoff = now - (7 * 86400)
     audit_cutoff = now - (30 * 86400)
+    polls_cutoff = now - (30 * 86400)
 
     await be.execute("DELETE FROM active_sessions WHERE expires_at <= ?", (now,))
     await be.execute("DELETE FROM processed_updates WHERE processed_at > 0 AND processed_at < ?", (updates_cutoff,))
     await be.execute("DELETE FROM audit_logs WHERE created_at > 0 AND created_at < ?", (audit_cutoff,))
+    await be.execute("DELETE FROM published_polls WHERE created_at > 0 AND created_at < ?", (polls_cutoff,))
     if quiz_retention_days > 0:
         await be.execute("DELETE FROM quizzes WHERE created_at > 0 AND created_at < ?", (quiz_cutoff,))
     await be.commit()

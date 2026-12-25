@@ -54,10 +54,10 @@ def _back_keyboard(lang: str, back_to: str = "settings") -> InlineKeyboardMarkup
     return InlineKeyboardMarkup([[InlineKeyboardButton(back_label, callback_data=f"panel:{back_to}")]])
 
 
-def build_main_keyboard(lang: str = "ar") -> InlineKeyboardMarkup:
+def build_main_keyboard(lang: str = "ar", is_admin_user: bool = False) -> InlineKeyboardMarkup:
     """Build the home quick-access keyboard."""
     if lang == "ar":
-        return InlineKeyboardMarkup([
+        rows = [
             [
                 InlineKeyboardButton("✍️ إنشاء سؤال جديد", callback_data="cmd:create"),
                 InlineKeyboardButton("🎯 بدء اختبار تفاعلي", callback_data="cmd:exam"),
@@ -80,9 +80,14 @@ def build_main_keyboard(lang: str = "ar") -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton("❓ دليل المساعدة الشامل", callback_data="help"),
+                InlineKeyboardButton("➕ أضفني لمجموعتك / قناتك", callback_data="panel:connect"),
             ],
-        ])
-    return InlineKeyboardMarkup([
+        ]
+        if is_admin_user:
+            rows.append([InlineKeyboardButton("🛡 لوحة الأدمن الشاملة", callback_data="admin:panel")])
+        return InlineKeyboardMarkup(rows)
+
+    rows = [
         [
             InlineKeyboardButton("✍️ Create Question", callback_data="cmd:create"),
             InlineKeyboardButton("🎯 Start Exam", callback_data="cmd:exam"),
@@ -105,8 +110,12 @@ def build_main_keyboard(lang: str = "ar") -> InlineKeyboardMarkup:
         ],
         [
             InlineKeyboardButton("❓ Help Guide", callback_data="help"),
+            InlineKeyboardButton("➕ Add to Group / Channel", callback_data="panel:connect"),
         ],
-    ])
+    ]
+    if is_admin_user:
+        rows.append([InlineKeyboardButton("🛡 Admin Command Center", callback_data="admin:panel")])
+    return InlineKeyboardMarkup(rows)
 
 
 def build_wizard_cancel_keyboard(lang: str = "ar") -> InlineKeyboardMarkup:
@@ -195,6 +204,7 @@ def build_controls_keyboard(lang: str, settings: UserSettings) -> InlineKeyboard
         ],
         [
             InlineKeyboardButton(f"🎯 مستوى الصعوبة: {humanize_difficulty(getattr(settings, 'difficulty', 'medium'), lang)}" if is_ar else f"🎯 Difficulty: {humanize_difficulty(getattr(settings, 'difficulty', 'medium'), lang)}", callback_data="panel:difficulty"),
+            InlineKeyboardButton("📢 هدف النشر" if is_ar else "📢 Publish Target", callback_data="panel:targets"),
         ],
         [
             InlineKeyboardButton("« الرئيسية" if is_ar else "« Home", callback_data="home"),
@@ -447,50 +457,66 @@ def build_wizard_confirm_keyboard(lang: str = "ar") -> InlineKeyboardMarkup:
     ])
 
 
-def build_admin_keyboard(lang: str, cfg: Dict[str, str]) -> InlineKeyboardMarkup:
-    """Build Telegram /admin inline dashboard keyboard."""
+def build_admin_keyboard(lang: str, cfg: Dict[str, str], is_owner_user: bool = False) -> InlineKeyboardMarkup:
+    """Build Telegram /admin 10-section Super-Admin Command Center hub."""
     is_ar = lang == "ar"
-    maint = cfg.get("maintenance_mode", "false").lower() in {"1", "true", "yes", "on"}
-    global_ai = cfg.get("global_ai_enabled", "true").lower() in {"1", "true", "yes", "on"}
-    auto_parse = cfg.get("global_group_auto_parse", "true").lower() in {"1", "true", "yes", "on"}
-    quota = cfg.get("ai_daily_quota", "30")
     return InlineKeyboardMarkup([
         [
-            InlineKeyboardButton(
-                f"🚧 {'الصيانة' if is_ar else 'Maint'}: {'ON' if maint else 'OFF'}",
-                callback_data="admin:toggle_maint",
-            ),
-            InlineKeyboardButton(
-                f"🤖 {'الذكاء' if is_ar else 'AI'}: {'ON' if global_ai else 'OFF'}",
-                callback_data="admin:toggle_ai",
-            ),
+            InlineKeyboardButton("⚙️ النظام والإعدادات" if is_ar else "⚙️ System & Switches", callback_data="admin:sys"),
+            InlineKeyboardButton("👥 المستخدمون" if is_ar else "👥 Users", callback_data="admin:users:1"),
         ],
         [
-            InlineKeyboardButton(
-                f"👥 {'تحليل المجموعات' if is_ar else 'Auto-Parse'}: {'ON' if auto_parse else 'OFF'}",
-                callback_data="admin:toggle_autoparse",
-            ),
-            InlineKeyboardButton(
-                f"📊 {'الحصة' if is_ar else 'Quota'}: {quota}",
-                callback_data="admin:quota",
-            ),
+            InlineKeyboardButton("🏘 المجموعات والقنوات" if is_ar else "🏘 Groups & Channels", callback_data="admin:chats:all:1"),
+            InlineKeyboardButton("📢 استوديو الإشعارات" if is_ar else "📢 Notification Studio", callback_data="admin:bcast"),
         ],
         [
-            InlineKeyboardButton("👥 المستخدمون" if is_ar else "👥 Users", callback_data="admin:users"),
-            InlineKeyboardButton("📢 القنوات" if is_ar else "📢 Channels", callback_data="admin:channels"),
+            InlineKeyboardButton("📊 التحليلات المتقدمة" if is_ar else "📊 Deep Analytics", callback_data="admin:stats"),
+            InlineKeyboardButton("📝 تخصيص النصوص" if is_ar else "📝 Custom Texts", callback_data="admin:texts"),
         ],
         [
-            InlineKeyboardButton("🌐 الويبهوك" if is_ar else "🌐 Webhook", callback_data="admin:webhook"),
-            InlineKeyboardButton("🔄 مزامنة الويبهوك" if is_ar else "🔄 Sync Webhook", callback_data="admin:webhook_sync"),
+            InlineKeyboardButton("📚 البنك والنسخ" if is_ar else "📚 Bank & Backup", callback_data="admin:bank"),
+            InlineKeyboardButton("🛡 المشرفون والصلاحيات" if is_ar else "🛡 Admins & RBAC", callback_data="admin:admins"),
         ],
         [
+            InlineKeyboardButton("🌐 الصحة والويبهوك" if is_ar else "🌐 Health & Webhook", callback_data="admin:health"),
             InlineKeyboardButton("📋 السجلات" if is_ar else "📋 Audit Logs", callback_data="admin:logs"),
-            InlineKeyboardButton("🧹 تنظيف" if is_ar else "🧹 Cleanup", callback_data="admin:cleanup"),
         ],
         [
             InlineKeyboardButton("🔁 تحديث" if is_ar else "🔁 Refresh", callback_data="admin:panel"),
             InlineKeyboardButton("« الرئيسية" if is_ar else "« Home", callback_data="home"),
         ],
+    ])
+
+
+def build_admin_system_keyboard(lang: str, cfg: Dict[str, str]) -> InlineKeyboardMarkup:
+    """Global system switches panel for admins."""
+    is_ar = lang == "ar"
+    maint = cfg.get("maintenance_mode", "false").lower() in {"1", "true", "yes", "on"}
+    global_ai = cfg.get("global_ai_enabled", "true").lower() in {"1", "true", "yes", "on"}
+    grp_ap = cfg.get("global_group_auto_parse", "true").lower() in {"1", "true", "yes", "on"}
+    ch_ap = cfg.get("global_channel_auto_parse", "true").lower() in {"1", "true", "yes", "on"}
+    g_prot = cfg.get("global_protect_content", "false").lower() in {"1", "true", "yes", "on"}
+    notify_new = cfg.get("notify_owner_new_chat", "true").lower() in {"1", "true", "yes", "on"}
+    quota = cfg.get("ai_daily_quota", "30")
+    fsub = (cfg.get("force_sub_channel") or "").strip()
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(f"🚧 {'الصيانة' if is_ar else 'Maint'}: {'ON' if maint else 'OFF'}", callback_data="admin:toggle_maint"),
+            InlineKeyboardButton(f"🤖 {'الذكاء العام' if is_ar else 'Global AI'}: {'ON' if global_ai else 'OFF'}", callback_data="admin:toggle_ai"),
+        ],
+        [
+            InlineKeyboardButton(f"👥 {'تحليل المجموعات' if is_ar else 'Group Parse'}: {'ON' if grp_ap else 'OFF'}", callback_data="admin:toggle_autoparse"),
+            InlineKeyboardButton(f"📢 {'تحليل القنوات' if is_ar else 'Ch Parse'}: {'ON' if ch_ap else 'OFF'}", callback_data="admin:toggle_ch_parse"),
+        ],
+        [
+            InlineKeyboardButton(f"🔒 {'حماية عامة' if is_ar else 'Protect All'}: {'ON' if g_prot else 'OFF'}", callback_data="admin:toggle_protect"),
+            InlineKeyboardButton(f"🔔 {'تنبيه الإضافات' if is_ar else 'New Chat Alert'}: {'ON' if notify_new else 'OFF'}", callback_data="admin:toggle_notify"),
+        ],
+        [
+            InlineKeyboardButton(f"📊 {'الحصة اليومية' if is_ar else 'AI Quota'}: {quota}", callback_data="admin:quota"),
+            InlineKeyboardButton(f"📌 {'الاشتراك الإجباري' if is_ar else 'Force-Sub'}: {'✅' if fsub else 'OFF'}", callback_data="admin:fsub_ask"),
+        ],
+        [InlineKeyboardButton("« لوحة الإدارة" if is_ar else "« Admin Hub", callback_data="admin:panel")],
     ])
 
 
@@ -507,8 +533,433 @@ def build_admin_quota_keyboard(lang: str, current_quota: int = 30) -> InlineKeyb
             row = []
     if row:
         rows.append(row)
-    rows.append([InlineKeyboardButton("« لوحة الإدارة" if is_ar else "« Admin", callback_data="admin:panel")])
+    rows.append([InlineKeyboardButton("« النظام" if is_ar else "« System", callback_data="admin:sys")])
     return InlineKeyboardMarkup(rows)
+
+
+def build_admin_users_keyboard(users: List[Dict], page: int, total_pages: int, lang: str = "ar") -> InlineKeyboardMarkup:
+    is_ar = lang == "ar"
+    rows = [
+        [InlineKeyboardButton("🔍 بحث عن مستخدم (ID / اسم)" if is_ar else "🔍 Search User (ID / Name)", callback_data="admin:usr_search")]
+    ]
+    for u in users:
+        uid = int(u["user_id"])
+        flags = ("🚫" if u.get("is_banned") else "") + ("⭐" if u.get("is_vip") else "")
+        name = str(u.get("display_name") or u.get("username") or uid)[:20]
+        rows.append([InlineKeyboardButton(f"{flags} {name} ({uid})", callback_data=f"admin:u:{uid}")])
+
+    nav = []
+    if page > 1:
+        nav.append(InlineKeyboardButton("⬅️", callback_data=f"admin:users:{page - 1}"))
+    nav.append(InlineKeyboardButton(f"{page}/{total_pages}", callback_data=f"admin:users:{page}"))
+    if page < total_pages:
+        nav.append(InlineKeyboardButton("➡️", callback_data=f"admin:users:{page + 1}"))
+    rows.append(nav)
+    rows.append([InlineKeyboardButton("« لوحة الإدارة" if is_ar else "« Admin Hub", callback_data="admin:panel")])
+    return InlineKeyboardMarkup(rows)
+
+
+def build_admin_user_detail_keyboard(
+    u: Dict,
+    lang: str = "ar",
+    is_owner_user: bool = False,
+    target_is_admin: bool = False,
+    target_is_owner: bool = False,
+) -> InlineKeyboardMarkup:
+    is_ar = lang == "ar"
+    uid = int(u["user_id"])
+    banned = bool(u.get("is_banned"))
+    vip = bool(u.get("is_vip"))
+    rows = [
+        [
+            InlineKeyboardButton(
+                ("✅ رفع الحظر" if is_ar else "✅ Unban") if banned else ("🚫 حظر المستخدم" if is_ar else "🚫 Ban User"),
+                callback_data=f"admin:u_ban:{uid}",
+            ),
+            InlineKeyboardButton(
+                ("⭐ إلغاء VIP" if is_ar else "⭐ Remove VIP") if vip else ("⭐ ترقية VIP" if is_ar else "⭐ Grant VIP"),
+                callback_data=f"admin:u_vip:{uid}",
+            ),
+        ],
+        [
+            InlineKeyboardButton("✉️ إرسال رسالة" if is_ar else "✉️ Direct Message", callback_data=f"admin:u_dm:{uid}"),
+            InlineKeyboardButton("🗑 حذف أسئلته" if is_ar else "🗑 Clear Quizzes", callback_data=f"admin:u_delq:{uid}"),
+        ],
+    ]
+    if is_owner_user and not target_is_owner:
+        rows.append([
+            InlineKeyboardButton(
+                ("🔻 إزالة من المشرفين" if is_ar else "🔻 Remove Admin")
+                if target_is_admin
+                else ("🛡 ترقية كمشرف" if is_ar else "🛡 Promote to Admin"),
+                callback_data=f"admin:u_adm:{uid}",
+            )
+        ])
+    rows.append([InlineKeyboardButton("« قائمة المستخدمين" if is_ar else "« Users List", callback_data="admin:users:1")])
+    return InlineKeyboardMarkup(rows)
+
+
+def build_admin_chats_keyboard(
+    chats: List[Dict],
+    chat_filter: str,
+    page: int,
+    total_pages: int,
+    lang: str = "ar",
+) -> InlineKeyboardMarkup:
+    is_ar = lang == "ar"
+    flt = chat_filter if chat_filter in {"all", "group", "channel"} else "all"
+    rows = [
+        [
+            InlineKeyboardButton(_selected_label("الكل" if is_ar else "All", flt == "all"), callback_data="admin:chats:all:1"),
+            InlineKeyboardButton(_selected_label("مجموعات" if is_ar else "Groups", flt == "group"), callback_data="admin:chats:group:1"),
+            InlineKeyboardButton(_selected_label("قنوات" if is_ar else "Channels", flt == "channel"), callback_data="admin:chats:channel:1"),
+        ]
+    ]
+    for ch in chats:
+        cid = int(ch["chat_id"])
+        ctype = str(ch.get("chat_type") or "group").lower()
+        icon = "📢" if ctype == "channel" else "👥"
+        status = "" if (ch.get("is_active", 1) and ch.get("enabled", 1)) else "⏸"
+        title = str(ch.get("title") or cid)[:22]
+        sent = int(ch.get("sent") or 0)
+        rows.append([InlineKeyboardButton(f"{icon}{status} {title} ({sent})", callback_data=f"admin:chat:{cid}")])
+
+    nav = []
+    if page > 1:
+        nav.append(InlineKeyboardButton("⬅️", callback_data=f"admin:chats:{flt}:{page - 1}"))
+    nav.append(InlineKeyboardButton(f"{page}/{total_pages}", callback_data=f"admin:chats:{flt}:{page}"))
+    if page < total_pages:
+        nav.append(InlineKeyboardButton("➡️", callback_data=f"admin:chats:{flt}:{page + 1}"))
+    rows.append(nav)
+    rows.append([InlineKeyboardButton("« لوحة الإدارة" if is_ar else "« Admin Hub", callback_data="admin:panel")])
+    return InlineKeyboardMarkup(rows)
+
+
+def build_admin_chat_detail_keyboard(chat_id: int, gcfg: Dict, lang: str = "ar") -> InlineKeyboardMarkup:
+    is_ar = lang == "ar"
+    cid = int(chat_id)
+    is_channel = str(gcfg.get("chat_type") or "").lower() == "channel"
+    en = bool(gcfg.get("enabled", True))
+    ap = bool(gcfg.get("auto_parse", True))
+    ds = bool(gcfg.get("auto_delete_source", False))
+    sb = bool(gcfg.get("show_buttons", not is_channel))
+    an = bool(gcfg.get("anonymous_polls", is_channel))
+    pc = bool(gcfg.get("protect_content", False))
+    ao = bool(gcfg.get("admin_only", False))
+    we = bool(gcfg.get("welcome_enabled", not is_channel))
+    fb = bool(gcfg.get("fun_breaks", False))
+    timer = int(gcfg.get("poll_timer") or 0)
+    timer_lbl = f"{timer}s" if timer else ("مفتوح" if is_ar else "Off")
+    cd = int(gcfg.get("quiz_cooldown") or 0)
+    cd_lbl = f"{cd}s" if cd else ("بلا" if is_ar else "Off")
+    rows = [
+        [
+            InlineKeyboardButton(f"{'▶️ تفعيل' if not en else '⏸ إيقاف مؤقت' if is_ar else ('▶️ Enable' if not en else '⏸ Pause')}", callback_data=f"admin:cs:{cid}:en"),
+            InlineKeyboardButton(f"🤖 {'التحليل' if is_ar else 'Parse'}: {'✅' if ap else '❌'}", callback_data=f"admin:cs:{cid}:ap"),
+        ],
+        [
+            InlineKeyboardButton(f"🗑 {'مسح الأصل' if is_ar else 'DelSrc'}: {'✅' if ds else '❌'}", callback_data=f"admin:cs:{cid}:ds"),
+            InlineKeyboardButton(f"🔘 {'الأزرار' if is_ar else 'Btns'}: {'✅' if sb else '❌'}", callback_data=f"admin:cs:{cid}:sb"),
+        ],
+        [
+            InlineKeyboardButton(f"⏱ {'المؤقت' if is_ar else 'Timer'}: {timer_lbl}", callback_data=f"admin:cs:{cid}:tm"),
+            InlineKeyboardButton(f"🔒 {'الحماية' if is_ar else 'Protect'}: {'✅' if pc else '❌'}", callback_data=f"admin:cs:{cid}:pc"),
+        ],
+    ]
+    if not is_channel:
+        rows.append([
+            InlineKeyboardButton(f"🕵️ {'مجهول' if is_ar else 'Anon'}: {'✅' if an else '❌'}", callback_data=f"admin:cs:{cid}:an"),
+            InlineKeyboardButton(f"👮 {'مشرفون فقط' if is_ar else 'AdminOnly'}: {'✅' if ao else '❌'}", callback_data=f"admin:cs:{cid}:ao"),
+        ])
+        rows.append([
+            InlineKeyboardButton(f"👋 {'الترحيب' if is_ar else 'Welcome'}: {'✅' if we else '❌'}", callback_data=f"admin:cs:{cid}:we"),
+            InlineKeyboardButton(f"🎉 {'الفواصل' if is_ar else 'Fun'}: {'✅' if fb else '❌'}", callback_data=f"admin:cs:{cid}:fb"),
+        ])
+        rows.append([
+            InlineKeyboardButton(f"⏳ {'التهدئة' if is_ar else 'Cooldown'}: {cd_lbl}", callback_data=f"admin:cs:{cid}:cd"),
+            InlineKeyboardButton("🔄 تصفير المتصدرين" if is_ar else "🔄 Reset Scores", callback_data=f"admin:c_rlb:{cid}"),
+        ])
+    rows.extend([
+        [
+            InlineKeyboardButton("✍️ ضبط التوقيع" if is_ar else "✍️ Set Signature", callback_data=f"admin:c_sig:{cid}"),
+            InlineKeyboardButton("🏆 المتصدرون" if is_ar else "🏆 Leaderboard", callback_data=f"admin:c_lb:{cid}"),
+        ],
+        [
+            InlineKeyboardButton("🎯 نشر سؤال (1)" if is_ar else "🎯 Drop 1 Quiz", callback_data=f"admin:c_drop:{cid}:1"),
+            InlineKeyboardButton("🚀 نشر 5 أسئلة" if is_ar else "🚀 Drop 5 Quizzes", callback_data=f"admin:c_drop:{cid}:5"),
+        ],
+        [
+            InlineKeyboardButton("🚪 مغادرة المحادثة" if is_ar else "🚪 Leave Chat", callback_data=f"admin:c_leave:{cid}"),
+            InlineKeyboardButton("« القائمة" if is_ar else "« Back", callback_data="admin:chats:all:1"),
+        ],
+    ])
+    return InlineKeyboardMarkup(rows)
+
+
+def build_channel_self_keyboard(chat_id: int, gcfg: Dict, lang: str = "ar") -> InlineKeyboardMarkup:
+    """Compact keyboard allowing regular Channel Admins to control their own channel safely."""
+    is_ar = lang == "ar"
+    cid = int(chat_id)
+    en = bool(gcfg.get("enabled", True))
+    ap = bool(gcfg.get("auto_parse", True))
+    ds = bool(gcfg.get("auto_delete_source", True))
+    sb = bool(gcfg.get("show_buttons", False))
+    pc = bool(gcfg.get("protect_content", False))
+    timer = int(gcfg.get("poll_timer") or 0)
+    timer_lbl = f"{timer}s" if timer else ("مفتوح" if is_ar else "Off")
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(f"{'▶️ تفعيل' if not en else '⏸ إيقاف' if is_ar else ('▶️ Enable' if not en else '⏸ Pause')}", callback_data=f"ch:{cid}:en"),
+            InlineKeyboardButton(f"🤖 {'التحليل' if is_ar else 'Parse'}: {'✅' if ap else '❌'}", callback_data=f"ch:{cid}:ap"),
+        ],
+        [
+            InlineKeyboardButton(f"🗑 {'مسح الأصل' if is_ar else 'DelSrc'}: {'✅' if ds else '❌'}", callback_data=f"ch:{cid}:ds"),
+            InlineKeyboardButton(f"🔘 {'الأزرار' if is_ar else 'Btns'}: {'✅' if sb else '❌'}", callback_data=f"ch:{cid}:sb"),
+        ],
+        [
+            InlineKeyboardButton(f"⏱ {'المؤقت' if is_ar else 'Timer'}: {timer_lbl}", callback_data=f"ch:{cid}:tm"),
+            InlineKeyboardButton(f"🔒 {'الحماية' if is_ar else 'Protect'}: {'✅' if pc else '❌'}", callback_data=f"ch:{cid}:pc"),
+        ],
+        [
+            InlineKeyboardButton("🎯 نشر سؤال" if is_ar else "🎯 Drop 1 Quiz", callback_data=f"ch:{cid}:d1"),
+            InlineKeyboardButton("🚀 نشر 3 أسئلة" if is_ar else "🚀 Drop 3 Quizzes", callback_data=f"ch:{cid}:d3"),
+        ],
+    ])
+
+
+def build_admin_broadcast_keyboard(lang: str = "ar") -> InlineKeyboardMarkup:
+    return build_admin_bcast_hub_keyboard(lang)
+
+
+def build_admin_bcast_hub_keyboard(lang: str = "ar") -> InlineKeyboardMarkup:
+    """Notification Studio Hub keyboard."""
+    is_ar = lang == "ar"
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("✍️ إشعار حر (نص / وسائط)" if is_ar else "✍️ Free Message / Media", callback_data="admin:b_free"),
+            InlineKeyboardButton("📋 قوالب جاهزة" if is_ar else "📋 Ready Templates", callback_data="admin:tpl:1"),
+        ],
+        [
+            InlineKeyboardButton("➕ حفظ قالب جديد" if is_ar else "➕ New Custom Template", callback_data="admin:tpl_new"),
+            InlineKeyboardButton("📊 سجل الإشعارات" if is_ar else "📊 Broadcast History", callback_data="admin:b_hist"),
+        ],
+        [InlineKeyboardButton("« لوحة الإدارة" if is_ar else "« Admin Hub", callback_data="admin:panel")],
+    ])
+
+
+def build_admin_templates_keyboard(
+    templates: List[Dict],
+    page: int,
+    total_pages: int,
+    lang: str = "ar",
+) -> InlineKeyboardMarkup:
+    is_ar = lang == "ar"
+    rows = []
+    for tpl in templates:
+        tid = str(tpl["tpl_id"])[:24]
+        prefix = "⭐️ " if tpl.get("builtin") else "📝 "
+        title = str(tpl.get("title") or tid)[:28]
+        if tpl.get("builtin"):
+            rows.append([InlineKeyboardButton(f"{prefix}{title}", callback_data=f"admin:tpl_use:{tid}")])
+        else:
+            rows.append([
+                InlineKeyboardButton(f"{prefix}{title}", callback_data=f"admin:tpl_use:{tid}"),
+                InlineKeyboardButton("🗑", callback_data=f"admin:tpl_del:{tid}"),
+            ])
+    nav = []
+    if page > 1:
+        nav.append(InlineKeyboardButton("⬅️", callback_data=f"admin:tpl:{page - 1}"))
+    nav.append(InlineKeyboardButton(f"{page}/{total_pages}", callback_data=f"admin:tpl:{page}"))
+    if page < total_pages:
+        nav.append(InlineKeyboardButton("➡️", callback_data=f"admin:tpl:{page + 1}"))
+    rows.append(nav)
+    rows.append([InlineKeyboardButton("« استوديو الإشعارات" if is_ar else "« Notification Studio", callback_data="admin:bcast")])
+    return InlineKeyboardMarkup(rows)
+
+
+def build_admin_bcast_draft_keyboard(draft: Dict, target_count: int, lang: str = "ar") -> InlineKeyboardMarkup:
+    """Pro Broadcast Studio Draft Card with prominent Preview-to-Self button."""
+    is_ar = lang == "ar"
+    aud = str(draft.get("audience") or "users")
+    aud_labels_ar = {
+        "users": "المستخدمون",
+        "vip": "VIP",
+        "active24h": "نشط 24س",
+        "groups": "المجموعات",
+        "channels": "القنوات",
+        "all": "الجميع",
+        "single": "معرّف محدد",
+    }
+    aud_lbl = aud_labels_ar.get(aud, aud) if is_ar else aud
+    silent = bool(draft.get("silent", False))
+    pin = bool(draft.get("pin", False))
+    protect = bool(draft.get("protect", False))
+    has_btn = bool(draft.get("button_text") and draft.get("button_url"))
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("👁 عرض على نفسي للتحقق" if is_ar else "👁 Preview to Myself", callback_data="admin:b_prev")],
+        [
+            InlineKeyboardButton(f"🎯 {'الجمهور' if is_ar else 'Audience'}: {aud_lbl}", callback_data="admin:b_aud_menu"),
+            InlineKeyboardButton(f"🔘 {'الزر' if is_ar else 'CTA'}: {'✅' if has_btn else '—'}", callback_data="admin:b_btn_menu"),
+        ],
+        [
+            InlineKeyboardButton(f"🔕 {'صامت' if is_ar else 'Silent'}: {'ON' if silent else 'OFF'}", callback_data="admin:b_opt:silent"),
+            InlineKeyboardButton(f"📌 {'تثبيت' if is_ar else 'Pin'}: {'ON' if pin else 'OFF'}", callback_data="admin:b_opt:pin"),
+        ],
+        [
+            InlineKeyboardButton(f"🔒 {'حماية' if is_ar else 'Protect'}: {'ON' if protect else 'OFF'}", callback_data="admin:b_opt:protect"),
+            InlineKeyboardButton("✏️ تعديل النص" if is_ar else "✏️ Edit Message", callback_data="admin:b_edit"),
+        ],
+        [
+            InlineKeyboardButton("💾 حفظ كقالب" if is_ar else "💾 Save Template", callback_data="admin:b_save"),
+            InlineKeyboardButton(f"🚀 {'إرسال الآن' if is_ar else 'Send Now'} ({target_count})", callback_data="admin:b_go"),
+        ],
+        [InlineKeyboardButton("❌ إلغاء المسودة" if is_ar else "❌ Cancel Draft", callback_data="admin:cancel_input")],
+    ])
+
+
+def build_admin_bcast_audience_keyboard(current_aud: str, lang: str = "ar") -> InlineKeyboardMarkup:
+    is_ar = lang == "ar"
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(_selected_label("👤 المستخدمون" if is_ar else "👤 Users", current_aud == "users"), callback_data="admin:b_aud:users"),
+            InlineKeyboardButton(_selected_label("⭐ VIP", current_aud == "vip"), callback_data="admin:b_aud:vip"),
+        ],
+        [
+            InlineKeyboardButton(_selected_label("🔥 نشط 24س" if is_ar else "🔥 Active 24h", current_aud == "active24h"), callback_data="admin:b_aud:active24h"),
+            InlineKeyboardButton(_selected_label("👥 المجموعات" if is_ar else "👥 Groups", current_aud == "groups"), callback_data="admin:b_aud:groups"),
+        ],
+        [
+            InlineKeyboardButton(_selected_label("📢 القنوات" if is_ar else "📢 Channels", current_aud == "channels"), callback_data="admin:b_aud:channels"),
+            InlineKeyboardButton(_selected_label("🌐 الجميع" if is_ar else "🌐 Everyone", current_aud == "all"), callback_data="admin:b_aud:all"),
+        ],
+        [
+            InlineKeyboardButton(_selected_label("🎯 معرّف محدد (ID/@ch)" if is_ar else "🎯 Specific ID/@ch", current_aud == "single"), callback_data="admin:b_aud:single"),
+        ],
+        [InlineKeyboardButton("« رجوع للمسودة" if is_ar else "« Back to Draft", callback_data="admin:b_draft")],
+    ])
+
+
+def build_admin_bcast_btn_keyboard(lang: str = "ar") -> InlineKeyboardMarkup:
+    is_ar = lang == "ar"
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("🎯 اختبار الويب" if is_ar else "🎯 Web Exam Button", callback_data="admin:b_btn:exam"),
+            InlineKeyboardButton("🌐 البوابة الرئيسية" if is_ar else "🌐 Portal Home Button", callback_data="admin:b_btn:home"),
+        ],
+        [
+            InlineKeyboardButton("✍️ زر مخصص (نص | رابط)" if is_ar else "✍️ Custom (Label | URL)", callback_data="admin:b_btn:custom"),
+            InlineKeyboardButton("🗑 إزالة الزر" if is_ar else "🗑 Remove Button", callback_data="admin:b_btn:clear"),
+        ],
+        [InlineKeyboardButton("« رجوع للمسودة" if is_ar else "« Back to Draft", callback_data="admin:b_draft")],
+    ])
+
+
+def build_admin_texts_keyboard(lang: str = "ar") -> InlineKeyboardMarkup:
+    is_ar = lang == "ar"
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🏠 رسالة ترحيب إضافية (/start)" if is_ar else "🏠 Extra /start Banner", callback_data="admin:txt:start")],
+        [InlineKeyboardButton("🚧 رسالة وضع الصيانة" if is_ar else "🚧 Maintenance Reason", callback_data="admin:txt:maint")],
+        [InlineKeyboardButton("✍️ توقيع القنوات الافتراضي" if is_ar else "✍️ Global Default Signature", callback_data="admin:txt:sig")],
+        [InlineKeyboardButton("❓ تذييل دليل المساعدة" if is_ar else "❓ Help Footer Text", callback_data="admin:txt:help")],
+        [InlineKeyboardButton("« لوحة الإدارة" if is_ar else "« Admin Hub", callback_data="admin:panel")],
+    ])
+
+
+def build_admin_admins_keyboard(
+    admins: List[Dict],
+    owner_ids: set,
+    lang: str = "ar",
+    is_owner_user: bool = False,
+) -> InlineKeyboardMarkup:
+    is_ar = lang == "ar"
+    rows = []
+    if is_owner_user:
+        rows.append([InlineKeyboardButton("➕ إضافة مشرف جديد (ID)" if is_ar else "➕ Add Co-Admin (ID)", callback_data="admin:adm_add")])
+    for row in admins:
+        uid = int(row["user_id"])
+        note = str(row.get("note") or "").strip()[:12]
+        perms_cnt = len(row.get("permissions") or [])
+        label = f"🛡 {uid}" + (f" ({note})" if note else "") + f" [{perms_cnt}/5]"
+        if is_owner_user and uid not in owner_ids:
+            rows.append([
+                InlineKeyboardButton(label, callback_data=f"admin:adm_edit:{uid}"),
+                InlineKeyboardButton("🗑", callback_data=f"admin:adm_del:{uid}"),
+            ])
+        else:
+            rows.append([InlineKeyboardButton(label, callback_data=f"admin:u:{uid}")])
+    rows.append([InlineKeyboardButton("« لوحة الإدارة" if is_ar else "« Admin Hub", callback_data="admin:panel")])
+    return InlineKeyboardMarkup(rows)
+
+
+def build_admin_perm_editor_keyboard(target_uid: int, perms: set, lang: str = "ar") -> InlineKeyboardMarkup:
+    """Granular RBAC permission editor for a co-admin (Owner only)."""
+    is_ar = lang == "ar"
+    uid = int(target_uid)
+    perm_meta = [
+        ("users", "👥 المستخدمون" if is_ar else "👥 Users"),
+        ("chats", "🏘 القنوات والمجموعات" if is_ar else "🏘 Chats"),
+        ("broadcast", "📢 الإشعارات" if is_ar else "📢 Broadcast"),
+        ("bank", "📚 بنك الأسئلة" if is_ar else "📚 Bank"),
+        ("system", "⚙️ النظام" if is_ar else "⚙️ System"),
+    ]
+    rows = []
+    cur = []
+    for key, label in perm_meta:
+        mark = "✅" if key in perms else "❌"
+        cur.append(InlineKeyboardButton(f"{mark} {label}", callback_data=f"admin:ap:{uid}:{key}"))
+        if len(cur) == 2:
+            rows.append(cur)
+            cur = []
+    if cur:
+        rows.append(cur)
+    rows.append([
+        InlineKeyboardButton("👑 صلاحية كاملة" if is_ar else "👑 Full", callback_data=f"admin:ar:{uid}:full"),
+        InlineKeyboardButton("📢 ناشر" if is_ar else "📢 Publisher", callback_data=f"admin:ar:{uid}:pub"),
+        InlineKeyboardButton("🛡 مراقب" if is_ar else "🛡 Moderator", callback_data=f"admin:ar:{uid}:mod"),
+    ])
+    rows.append([
+        InlineKeyboardButton("🗑 إزالة المشرف" if is_ar else "🗑 Remove Admin", callback_data=f"admin:adm_del:{uid}"),
+        InlineKeyboardButton("« المشرفون" if is_ar else "« Admins", callback_data="admin:admins"),
+    ])
+    return InlineKeyboardMarkup(rows)
+
+
+def build_admin_health_keyboard(lang: str = "ar") -> InlineKeyboardMarkup:
+    is_ar = lang == "ar"
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("🔄 مزامنة الويبهوك" if is_ar else "🔄 Sync Webhook", callback_data="admin:webhook_sync"),
+            InlineKeyboardButton("📜 تحديث الأوامر" if is_ar else "📜 Refresh Menus", callback_data="admin:sync_cmds"),
+        ],
+        [
+            InlineKeyboardButton("🧹 تنظيف قاعدة البيانات" if is_ar else "🧹 Run DB Cleanup", callback_data="admin:cleanup"),
+        ],
+        [InlineKeyboardButton("« لوحة الإدارة" if is_ar else "« Admin Hub", callback_data="admin:panel")],
+    ])
+
+
+def build_admin_bank_keyboard(categories: List[tuple], lang: str = "ar") -> InlineKeyboardMarkup:
+    is_ar = lang == "ar"
+    rows = [
+        [
+            InlineKeyboardButton("💾 نسخ احتياطي شامل (JSON)" if is_ar else "💾 Full JSON Backup", callback_data="admin:backup"),
+            InlineKeyboardButton("📚 تصفح بنك الأسئلة" if is_ar else "📚 Browse Quiz Bank", callback_data="bank:1"),
+        ],
+    ]
+    for cname, cnt in categories[:6]:
+        rows.append([
+            InlineKeyboardButton(f"🏷 {cname[:16]} ({cnt})", callback_data=f"bank_cat:{cname[:18]}"),
+            InlineKeyboardButton("🗑", callback_data=f"admin:catdel:{cname[:18]}"),
+        ])
+    rows.append([InlineKeyboardButton("« لوحة الإدارة" if is_ar else "« Admin Hub", callback_data="admin:panel")])
+    return InlineKeyboardMarkup(rows)
+
+
+def build_admin_cancel_input_keyboard(lang: str = "ar") -> InlineKeyboardMarkup:
+    is_ar = lang == "ar"
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("❌ إلغاء العملية" if is_ar else "❌ Cancel", callback_data="admin:cancel_input")]
+    ])
 
 
 def build_bank_keyboard(
@@ -575,33 +1026,57 @@ def build_exam_setup_keyboard(lang: str = "ar", categories: Optional[List[tuple]
     return InlineKeyboardMarkup(rows)
 
 
-def build_group_settings_keyboard(lang: str, gcfg: Dict) -> InlineKeyboardMarkup:
-    """Build per-group admin settings inline keyboard."""
+def build_group_settings_keyboard(lang: str, gcfg: Dict, callback_prefix: str = "grp") -> InlineKeyboardMarkup:
+    """Build pro per-group/per-channel admin settings inline keyboard."""
     is_ar = lang == "ar"
+    p = callback_prefix
+    en = bool(gcfg.get("enabled", True))
     ap = bool(gcfg.get("auto_parse", True))
+    ds = bool(gcfg.get("auto_delete_source", False))
+    sb = bool(gcfg.get("show_buttons", True))
+    an = bool(gcfg.get("anonymous_polls", False))
+    pc = bool(gcfg.get("protect_content", False))
+    ao = bool(gcfg.get("admin_only", False))
+    we = bool(gcfg.get("welcome_enabled", True))
     fb = bool(gcfg.get("fun_breaks", False))
+    timer = int(gcfg.get("poll_timer") or 0)
+    timer_lbl = f"{timer}s" if timer else ("مفتوح" if is_ar else "Off")
+    cd = int(gcfg.get("quiz_cooldown") or 0)
+    cd_lbl = f"{cd}s" if cd else ("بلا" if is_ar else "Off")
     interval = gcfg.get("fun_interval", 6)
     style = gcfg.get("fun_style", "mixed")
     glang = gcfg.get("language", "auto")
     return InlineKeyboardMarkup([
         [
-            InlineKeyboardButton(
-                f"🤖 {'التحليل التلقائي' if is_ar else 'Auto-Parse'}: {'✅' if ap else '❌'}",
-                callback_data="grp:toggle_autoparse",
-            ),
+            InlineKeyboardButton(f"{'▶️ تفعيل البوت' if not en else '⏸ إيقاف البوت' if is_ar else ('▶️ Enable' if not en else '⏸ Pause')}", callback_data=f"{p}:toggle_enabled"),
+            InlineKeyboardButton(f"🤖 {'التحليل' if is_ar else 'Auto-Parse'}: {'✅' if ap else '❌'}", callback_data=f"{p}:toggle_autoparse"),
         ],
         [
-            InlineKeyboardButton(
-                f"🎉 {'الفواصل الترفيهية' if is_ar else 'Fun Breaks'}: {'✅' if fb else '❌'}",
-                callback_data="grp:toggle_fun",
-            ),
+            InlineKeyboardButton(f"🗑 {'مسح الأصل' if is_ar else 'Auto-Del'}: {'✅' if ds else '❌'}", callback_data=f"{p}:toggle_delsrc"),
+            InlineKeyboardButton(f"🔘 {'الأزرار' if is_ar else 'Buttons'}: {'✅' if sb else '❌'}", callback_data=f"{p}:toggle_buttons"),
         ],
         [
-            InlineKeyboardButton(f"⏱ {'المعدل' if is_ar else 'Every'}: {interval}", callback_data="grp:cycle_interval"),
-            InlineKeyboardButton(f"🎨 {'النمط' if is_ar else 'Style'}: {style}", callback_data="grp:cycle_style"),
+            InlineKeyboardButton(f"🕵️ {'مجهول' if is_ar else 'Anon Poll'}: {'✅' if an else '❌'}", callback_data=f"{p}:toggle_anon"),
+            InlineKeyboardButton(f"⏱ {'المؤقت' if is_ar else 'Timer'}: {timer_lbl}", callback_data=f"{p}:cycle_timer"),
         ],
         [
-            InlineKeyboardButton(f"🌐 {'اللغة' if is_ar else 'Lang'}: {glang}", callback_data="grp:cycle_lang"),
+            InlineKeyboardButton(f"🔒 {'الحماية' if is_ar else 'Protect'}: {'✅' if pc else '❌'}", callback_data=f"{p}:toggle_protect"),
+            InlineKeyboardButton(f"👮 {'مشرفون فقط' if is_ar else 'Admin-Only'}: {'✅' if ao else '❌'}", callback_data=f"{p}:toggle_adminonly"),
+        ],
+        [
+            InlineKeyboardButton(f"👋 {'الترحيب' if is_ar else 'Welcome'}: {'✅' if we else '❌'}", callback_data=f"{p}:toggle_welcome"),
+            InlineKeyboardButton(f"🎉 {'الفواصل' if is_ar else 'Fun'}: {'✅' if fb else '❌'}", callback_data=f"{p}:toggle_fun"),
+        ],
+        [
+            InlineKeyboardButton(f"⏳ {'التهدئة' if is_ar else 'Cooldown'}: {cd_lbl}", callback_data=f"{p}:cycle_cooldown"),
+            InlineKeyboardButton("🔄 تصفير المتصدرين" if is_ar else "🔄 Reset Scores", callback_data=f"{p}:reset_lb"),
+        ],
+        [
+            InlineKeyboardButton(f"⏱ {'المعدل' if is_ar else 'Every'}: {interval}", callback_data=f"{p}:cycle_interval"),
+            InlineKeyboardButton(f"🎨 {'النمط' if is_ar else 'Style'}: {style}", callback_data=f"{p}:cycle_style"),
+        ],
+        [
+            InlineKeyboardButton(f"🌐 {'اللغة' if is_ar else 'Lang'}: {glang}", callback_data=f"{p}:cycle_lang"),
         ],
     ])
 

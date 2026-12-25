@@ -21,7 +21,7 @@ except ImportError:
 from bot.config import OPENAI_MODEL
 from bot.constants import AI_PROVIDER_CATALOG
 from bot.core.formatting import esc, safe_edit, safe_reply
-from bot.core.middleware import enforce_guards, is_admin
+from bot.core.middleware import enforce_guards, has_permission_async, is_admin
 from bot.database import (
     DB,
     fetch_quiz,
@@ -159,9 +159,133 @@ async def callback_query_handler(update: Update, context: ContextTypes.DEFAULT_T
                 await query.answer()
 
     try:
+        # Force-Subscribe Verify
+        if data == "fsub:check" and user:
+            from bot.core.middleware import check_force_subscribe, invalidate_forcesub_cache, is_admin_async
+            invalidate_forcesub_cache(user.id)
+            ok, _ = await check_force_subscribe(context.bot, user.id)
+            if ok:
+                await answer_once(get_text("forcesub_verified", lang), show_alert=False)
+                admin_flag = await is_admin_async(user.id)
+                await safe_edit(query, get_text("start", lang), reply_markup=build_main_keyboard(lang, is_admin_user=admin_flag), parse_mode=None)
+            else:
+                await answer_once(get_text("forcesub_required", lang), show_alert=True)
+            return
+
         # Admin Dashboard
         if data.startswith("admin:") and user:
             answered = await handle_admin_callback(query, user.id, lang, data, context)
+            return
+
+        # Channel Admin Self-Service
+        if data.startswith("ch:") and user:
+            from bot.handlers.admin import handle_channel_self_callback
+            answered = await handle_channel_self_callback(query, user.id, lang, data, context)
+            return
+
+        # Connect Bot to Group/Channel Guide
+        if data == "panel:connect":
+            from telegram import InlineKeyboardButton as _Btn, InlineKeyboardMarkup as _Mk
+            from bot.core.runtime import runtime
+            bot_user = context.bot_data.get("bot_username") or await runtime.get_bot_username() or "MCQ_Question_Creator_bot"
+            if lang == "ar":
+                txt = (
+                    "➕ <b>أضف البوت إلى مجموعتك أو قناتك</b>\n"
+                    "───────────────────────\n"
+                    "1️⃣ اضغط أحد الأزرار أدناه لاختيار مجموعتك أو قناتك.\n"
+                    "2️⃣ امنح البوت صلاحية المشرف (نشر وتعديل وحذف الرسائل).\n"
+                    "3️⃣ استخدم <code>/groupsettings</code> في المجموعات أو <code>/channelsetup @channel</code> في القنوات للتحكم الكامل!"
+                )
+                kb = _Mk([
+                    [_Btn("👥 إضافة إلى مجموعة", url=f"https://t.me/{bot_user}?startgroup=true")],
+                    [_Btn("📢 إضافة إلى قناة (مشرف)", url=f"https://t.me/{bot_user}?startchannel=true&admin=post_messages+edit_messages+delete_messages")],
+                    [_Btn("« الرئيسية", callback_data="home")],
+                ])
+            else:
+                txt = (
+                    "➕ <b>Add Bot to Your Group or Channel</b>\n"
+                    "───────────────────────\n"
+                    "1️⃣ Tap one of the buttons below.\n"
+                    "2️⃣ Grant administrator permissions (post/edit/delete).\n"
+                    "3️⃣ Use <code>/groupsettings</code> in groups or <code>/channelsetup @channel</code> for channels!"
+                )
+                kb = _Mk([
+                    [_Btn("👥 Add to Group", url=f"https://t.me/{bot_user}?startgroup=true")],
+                    [_Btn("📢 Add to Channel (Admin)", url=f"https://t.me/{bot_user}?startchannel=true&admin=post_messages+edit_messages+delete_messages")],
+                    [_Btn("« Home", callback_data="home")],
+                ])
+            await safe_edit(query, txt, reply_markup=kb, parse_mode="HTML")
+            return
+
+        # Quick Publish Target Switcher
+        if data == "panel:targets" and user:
+            from telegram import InlineKeyboardButton as _Btn, InlineKeyboardMarkup as _Mk
+            from bot.database import list_managed_chats
+            cur_s = await get_user_settings(user.id)
+            can_manage_all = await has_permission_async(user.id, "chats")
+            chats, _ = await list_managed_chats(
+                active_only=True,
+                limit=10 if can_manage_all else 15,
+                offset=0,
+            )
+            visible_chats = []
+            seen_ids = set()
+            for ch in chats:
+                cid = int(ch["chat_id"])
+                if can_manage_all or str(cur_s.default_target or "") == str(cid):
+                    visible_chats.append(ch)
+                    seen_ids.add(cid)
+                    continue
+                with contextlib.suppress(Exception):
+                    member = await context.bot.get_chat_member(cid, user.id)
+                    if getattr(member, "status", "") in {"administrator", "creator"}:
+                        visible_chats.append(ch)
+                        seen_ids.add(cid)
+            rows = [[_Btn(("• هذا الخاص •" if not cur_s.default_target else "هذا الخاص") if lang == "ar" else ("• This Private Chat •" if not cur_s.default_target else "This Private Chat"), callback_data="set_target:private")]]
+            if cur_s.default_target and str(cur_s.default_target).lstrip("-").isdigit():
+                cur_cid = int(cur_s.default_target)
+                if cur_cid not in seen_ids:
+                    cur_lbl = str(cur_s.default_target_title or cur_cid)[:24]
+                    rows.append([_Btn(f"• 📌 {cur_lbl} •", callback_data=f"set_target:{cur_cid}")])
+            for ch in visible_chats:
+                cid = int(ch["chat_id"])
+                ctype = str(ch.get("chat_type") or "group").lower()
+                icon = "📢" if ctype == "channel" else "👥"
+                title = str(ch.get("title") or cid)[:24]
+                selected = str(cur_s.default_target or "") == str(cid)
+                rows.append([_Btn(f"• {icon} {title} •" if selected else f"{icon} {title}", callback_data=f"set_target:{cid}")])
+            rows.append([_Btn("« الإعدادات" if lang == "ar" else "« Settings", callback_data="panel:settings")])
+            txt = (
+                "📢 <b>اختر هدف النشر الافتراضي للأسئلة:</b>\n<i>لإضافة قناة/مجموعة أخرى استخدم <code>/setchannel @channel</code> أو <code>/publishhere</code> داخلها.</i>"
+                if lang == "ar"
+                else "📢 <b>Select Default Publishing Target:</b>\n<i>To link another chat, use <code>/setchannel @channel</code> or <code>/publishhere</code> inside it.</i>"
+            )
+            await safe_edit(query, txt, reply_markup=_Mk(rows), parse_mode="HTML")
+            return
+
+        if data.startswith("set_target:") and user:
+            val = data.split(":", 1)[1]
+            if val == "private":
+                await update_user_settings(user.id, default_target=None, default_target_title="")
+            elif val.lstrip("-").isdigit():
+                cid = int(val)
+                authorized = await has_permission_async(user.id, "chats")
+                if not authorized:
+                    with contextlib.suppress(Exception):
+                        member = await context.bot.get_chat_member(cid, user.id)
+                        authorized = getattr(member, "status", "") in {"administrator", "creator"}
+                if not authorized:
+                    await answer_once(
+                        "⛔ يجب أن تكون مشرفاً في هذه المحادثة لتحديدها كهدف نشر."
+                        if lang == "ar"
+                        else "⛔ You must be an administrator of that chat to set it as your publish target.",
+                        show_alert=True,
+                    )
+                    return
+                from bot.database import get_group_settings
+                gcfg = await get_group_settings(cid)
+                await update_user_settings(user.id, default_target=cid, default_target_title=gcfg.get("title") or str(cid))
+            await edit_panel(query, user.id, lang, "settings")
             return
 
         # Quiz Bank Management
@@ -169,14 +293,16 @@ async def callback_query_handler(update: Update, context: ContextTypes.DEFAULT_T
             answered = await handle_bank_callback(query, user.id, lang, data)
             return
 
-        # Group Settings
-        if data.startswith("grp:") and user:
+        # Group Settings & Actions
+        if (data.startswith("grp:") or data.startswith("grp_act:")) and user:
             answered = await handle_group_callback(query, chat, user.id, lang, data, context)
             return
 
         # Navigation & Home
         if data in {"home", "start"}:
-            await safe_edit(query, get_text("start", lang), reply_markup=build_main_keyboard(lang), parse_mode=None)
+            from bot.core.middleware import is_admin_async
+            admin_flag = await is_admin_async(user.id) if user else False
+            await safe_edit(query, get_text("start", lang), reply_markup=build_main_keyboard(lang, is_admin_user=admin_flag), parse_mode=None)
             return
         if data == "help":
             await safe_edit(query, get_text("help", lang), reply_markup=build_main_keyboard(lang), parse_mode=None)

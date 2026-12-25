@@ -810,6 +810,8 @@ def create_app() -> Any:
             document.getElementById('statsGrid').innerHTML =
               `<div class="stat-tile"><div class="stat-num">${d.total_users}</div><div class="stat-lbl">المستخدمون (24س: ${d.active_24h})</div></div>`+
               `<div class="stat-tile"><div class="stat-num" style="color:#34d399;">${d.total_quizzes}</div><div class="stat-lbl">الأسئلة</div></div>`+
+              `<div class="stat-tile"><div class="stat-num" style="color:#60a5fa;">${d.total_groups||0} / ${d.total_channels_only||0}</div><div class="stat-lbl">مجموعات / قنوات</div></div>`+
+              `<div class="stat-tile"><div class="stat-num" style="color:#a78bfa;">${d.total_poll_answers||0}</div><div class="stat-lbl">إجابات الاستفتاءات</div></div>`+
               `<div class="stat-tile"><div class="stat-num" style="color:#f59e0b;">${d.total_exams}</div><div class="stat-lbl">الاختبارات</div></div>`+
               `<div class="stat-tile"><div class="stat-num" style="font-size:18px;">${esc(d.db_backend)}</div><div class="stat-lbl">${p}</div></div>`;
             const wh = d.webhook || {};
@@ -877,7 +879,17 @@ def create_app() -> Any:
             return JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)
         body = await request.json()
         key = str(body.get("key", "")).strip()
-        allowed_keys = {"maintenance_mode", "maintenance_reason", "global_ai_enabled", "global_group_auto_parse", "ai_daily_quota"}
+        allowed_keys = {
+            "maintenance_mode",
+            "maintenance_reason",
+            "global_ai_enabled",
+            "global_group_auto_parse",
+            "global_channel_auto_parse",
+            "global_protect_content",
+            "force_sub_channel",
+            "notify_owner_new_chat",
+            "ai_daily_quota",
+        }
         if key not in allowed_keys:
             return JSONResponse({"ok": False, "error": "disallowed_key"}, status_code=400)
         await init_db()
