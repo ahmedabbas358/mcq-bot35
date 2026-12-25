@@ -409,7 +409,8 @@ def create_app() -> Any:
             else:
                 search_html = f'<div class="card"><p style="color:var(--text-muted);">لا توجد أسئلة مطابقة لـ "{html.escape(q)}"</p></div>'
 
-        bot_url = f"https://t.me/{TELEGRAM_BOT_USERNAME}" if TELEGRAM_BOT_USERNAME else "#"
+        bot_username = TELEGRAM_BOT_USERNAME or await runtime.get_bot_username()
+        bot_url = f"https://t.me/{bot_username}" if bot_username else "#"
         body = f"""
         <div class="card">
           <div class="top-meta">
@@ -481,7 +482,8 @@ def create_app() -> Any:
         telegram_share = f"https://t.me/share/url?url={quote_plus(preview_url)}&text={quote_plus(question_raw[:120])}" if preview_url else ""
         wa_text = f"{question_raw[:100]}... {preview_url}" if preview_url else question_raw
         whatsapp_share = f"https://wa.me/?text={quote_plus(wa_text)}"
-        deep_link = f"https://t.me/{TELEGRAM_BOT_USERNAME}?start=quiz_{quiz_id}" if TELEGRAM_BOT_USERNAME else ""
+        bot_username = TELEGRAM_BOT_USERNAME or await runtime.get_bot_username()
+        deep_link = f"https://t.me/{bot_username}?start=quiz_{quiz_id}" if bot_username else ""
 
         buttons = []
         if deep_link:

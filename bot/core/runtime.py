@@ -6,6 +6,7 @@ update deduplication, webhook registration, and self-healing health checks.
 import asyncio
 import contextlib
 import logging
+import os
 import time
 from typing import Any, Dict, Optional
 
@@ -15,6 +16,7 @@ except ImportError:
     Update = None
 
 from bot.config import (
+    TELEGRAM_BOT_USERNAME,
     get_bot_token,
     resolve_public_base_url,
     resolve_webhook_secret,
@@ -32,10 +34,16 @@ class BotRuntime:
     """Singleton lifecycle controller for webhook / serverless execution (Vercel)."""
 
     def __init__(self) -> None:
-        self._lock = asyncio.Lock()
+        self._lock: Optional[asyncio.Lock] = None
         self._app: Optional[Any] = None
         self._initialized: bool = False
         self._started_at: float = time.time()
+        self._bot_username: str = ""
+
+    def _get_lock(self) -> asyncio.Lock:
+        if self._lock is None:
+            self._lock = asyncio.Lock()
+        return self._lock
 
     @property
     def uptime_seconds(self) -> int:
@@ -46,7 +54,7 @@ class BotRuntime:
         if self._initialized and self._app is not None:
             return self._app
 
-        async with self._lock:
+        async with self._get_lock():
             if self._initialized and self._app is not None:
                 return self._app
 
@@ -57,12 +65,28 @@ class BotRuntime:
             await app.initialize()
             with contextlib.suppress(Exception):
                 me = await app.bot.get_me()
-                app.bot_data["bot_username"] = me.username or ""
+                self._bot_username = (me.username or "").strip().lstrip("@")
+                app.bot_data["bot_username"] = self._bot_username
                 app.bot_data["bot_id"] = me.id
             self._app = app
             self._initialized = True
             logger.info("BotRuntime initialized for serverless webhook processing")
             return self._app
+
+    async def get_bot_username(self) -> str:
+        """Return configured or auto-discovered Telegram bot username without blocking offline tests."""
+        env_user = (os.getenv("TELEGRAM_BOT_USERNAME", "") or TELEGRAM_BOT_USERNAME).strip().lstrip("@")
+        if env_user:
+            return env_user
+        if self._bot_username:
+            return self._bot_username
+        if not get_bot_token():
+            return ""
+        try:
+            app = await asyncio.wait_for(self.get_application(), timeout=4.0)
+            return self._bot_username or (app.bot_data.get("bot_username") or "")
+        except Exception:
+            return self._bot_username
 
     async def process_webhook_payload(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """Deduplicate and process a single Telegram webhook update payload."""
@@ -166,7 +190,7 @@ class BotRuntime:
         return {"action": "healthy", "status": status}
 
     async def shutdown(self) -> None:
-        async with self._lock:
+        async with self._get_lock():
             if self._app is not None:
                 with contextlib.suppress(Exception):
                     await self._app.shutdown()

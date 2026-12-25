@@ -132,9 +132,11 @@ TURSO_DATABASE_URL = os.getenv("TURSO_DATABASE_URL", "").strip()
 TURSO_AUTH_TOKEN = os.getenv("TURSO_AUTH_TOKEN", "").strip()
 
 # Admin, Security, Quotas & Rate Limits
-ADMIN_USER_IDS: Set[int] = parse_admin_ids(
-    ",".join(filter(None, [os.getenv("ADMIN_USER_IDS", ""), os.getenv("OWNER_USER_ID", "")]))
-)
+DEFAULT_OWNER_USER_ID = "1339627053"
+_raw_admin_ids = ",".join(
+    filter(None, [os.getenv("ADMIN_USER_IDS", ""), os.getenv("OWNER_USER_ID", "")])
+) or DEFAULT_OWNER_USER_ID
+ADMIN_USER_IDS: Set[int] = parse_admin_ids(_raw_admin_ids)
 ADMIN_SECRET = os.getenv("ADMIN_SECRET", "").strip()
 CRON_SECRET = os.getenv("CRON_SECRET", "").strip()
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip()

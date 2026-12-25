@@ -10,7 +10,7 @@ import unittest
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from bot.config import parse_admin_ids, resolve_public_base_url, resolve_webhook_secret
+from bot.config import ADMIN_USER_IDS, parse_admin_ids, resolve_public_base_url, resolve_webhook_secret
 from bot.core.formatting import chunk_text, esc, strip_html_tags
 from bot.core.middleware import RateLimiter
 from bot.services.exporter import create_export_file, export_to_anki_tsv, export_to_html
@@ -30,6 +30,10 @@ class TestMiddlewareAndUtilities(unittest.TestCase):
     def test_parse_admin_ids(self):
         ids = parse_admin_ids("123, 456;789 bad -10")
         self.assertEqual(ids, {123, 456, 789, -10})
+
+    def test_default_owner_admin_id(self):
+        if not os.getenv("ADMIN_USER_IDS") and not os.getenv("OWNER_USER_ID"):
+            self.assertIn(1339627053, ADMIN_USER_IDS)
 
     def test_resolve_webhook_secret_deterministic_and_url_safe(self):
         os.environ.pop("WEBHOOK_SECRET", None)
