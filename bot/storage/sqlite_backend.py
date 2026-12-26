@@ -31,7 +31,16 @@ class SQLiteBackend(StorageBackend):
         self.is_persistent = not (IS_VERCEL and db_path.startswith("/tmp"))
         self._aio_conn: Optional[Any] = None
         self._sync_conn: Optional[sqlite3.Connection] = None
-        self._lock = asyncio.Lock()
+        self._conn_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._lock: Optional[asyncio.Lock] = None
+        self._lock_loop: Optional[asyncio.AbstractEventLoop] = None
+
+    def _get_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._lock is None or self._lock_loop is not loop:
+            self._lock = asyncio.Lock()
+            self._lock_loop = loop
+        return self._lock
 
     def _ensure_parent_dir(self) -> None:
         if self.db_path == ":memory:":
@@ -42,41 +51,52 @@ class SQLiteBackend(StorageBackend):
         except Exception as exc:
             logger.warning("Could not create DB parent directory for %s: %s", self.db_path, exc)
 
-    async def connect(self) -> None:
-        async with self._lock:
-            if self._aio_conn is not None or self._sync_conn is not None:
+    async def _connect_unlocked(self) -> None:
+        loop = asyncio.get_running_loop()
+        if self._aio_conn is not None:
+            if self._conn_loop is loop:
                 return
-            self._ensure_parent_dir()
-            if aiosqlite is not None:
-                conn = await aiosqlite.connect(self.db_path, timeout=15.0)
-                conn.row_factory = aiosqlite.Row
-                await conn.execute("PRAGMA journal_mode = WAL")
-                await conn.execute("PRAGMA synchronous = NORMAL")
-                await conn.execute("PRAGMA busy_timeout = 10000")
-                await conn.execute("PRAGMA foreign_keys = ON")
-                self._aio_conn = conn
-                logger.info("Connected to SQLite via aiosqlite (%s)", self.db_path)
-            else:
-                def _open_sync() -> sqlite3.Connection:
-                    conn = sqlite3.connect(self.db_path, timeout=15.0, check_same_thread=False)
-                    conn.row_factory = sqlite3.Row
-                    conn.execute("PRAGMA journal_mode = WAL")
-                    conn.execute("PRAGMA synchronous = NORMAL")
-                    conn.execute("PRAGMA busy_timeout = 10000")
-                    conn.execute("PRAGMA foreign_keys = ON")
-                    return conn
+            self._aio_conn = None
+            self._conn_loop = None
+        if self._sync_conn is not None:
+            return
+        self._ensure_parent_dir()
+        if aiosqlite is not None:
+            conn = await aiosqlite.connect(self.db_path, timeout=15.0)
+            conn.row_factory = aiosqlite.Row
+            await conn.execute("PRAGMA journal_mode = WAL")
+            await conn.execute("PRAGMA synchronous = NORMAL")
+            await conn.execute("PRAGMA busy_timeout = 10000")
+            await conn.execute("PRAGMA foreign_keys = ON")
+            self._aio_conn = conn
+            self._conn_loop = loop
+            logger.info("Connected to SQLite via aiosqlite (%s)", self.db_path)
+        else:
+            def _open_sync() -> sqlite3.Connection:
+                conn = sqlite3.connect(self.db_path, timeout=15.0, check_same_thread=False)
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA journal_mode = WAL")
+                conn.execute("PRAGMA synchronous = NORMAL")
+                conn.execute("PRAGMA busy_timeout = 10000")
+                conn.execute("PRAGMA foreign_keys = ON")
+                return conn
 
-                self._sync_conn = await asyncio.to_thread(_open_sync)
-                logger.info("Connected to SQLite via stdlib sqlite3 fallback (%s)", self.db_path)
+            self._sync_conn = await asyncio.to_thread(_open_sync)
+            self._conn_loop = loop
+            logger.info("Connected to SQLite via stdlib sqlite3 fallback (%s)", self.db_path)
+
+    async def connect(self) -> None:
+        async with self._get_lock():
+            await self._connect_unlocked()
 
     async def raw_connection(self) -> Any:
         """Return underlying connection object for legacy DB.conn() callers."""
-        if self._aio_conn is None and self._sync_conn is None:
-            await self.connect()
-        return self._aio_conn if self._aio_conn is not None else self._sync_conn
+        async with self._get_lock():
+            await self._connect_unlocked()
+            return self._aio_conn if self._aio_conn is not None else self._sync_conn
 
     async def close(self) -> None:
-        async with self._lock:
+        async with self._get_lock():
             if self._aio_conn is not None:
                 try:
                     await self._aio_conn.close()
@@ -91,20 +111,19 @@ class SQLiteBackend(StorageBackend):
                     await asyncio.to_thread(conn.close)
                 except Exception as exc:
                     logger.warning("Error closing sqlite3 connection: %s", exc)
+            self._conn_loop = None
 
     async def execute(self, sql: str, params: Sequence[Any] = ()) -> Any:
-        if self._aio_conn is None and self._sync_conn is None:
-            await self.connect()
-        async with self._lock:
+        async with self._get_lock():
+            await self._connect_unlocked()
             if self._aio_conn is not None:
                 return await self._aio_conn.execute(sql, tuple(params))
             assert self._sync_conn is not None
             return await asyncio.to_thread(self._sync_conn.execute, sql, tuple(params))
 
     async def fetchone(self, sql: str, params: Sequence[Any] = ()) -> Optional[Dict[str, Any]]:
-        if self._aio_conn is None and self._sync_conn is None:
-            await self.connect()
-        async with self._lock:
+        async with self._get_lock():
+            await self._connect_unlocked()
             if self._aio_conn is not None:
                 cur = await self._aio_conn.execute(sql, tuple(params))
                 row = await cur.fetchone()
@@ -119,9 +138,8 @@ class SQLiteBackend(StorageBackend):
             return await asyncio.to_thread(_run)
 
     async def fetchall(self, sql: str, params: Sequence[Any] = ()) -> List[Dict[str, Any]]:
-        if self._aio_conn is None and self._sync_conn is None:
-            await self.connect()
-        async with self._lock:
+        async with self._get_lock():
+            await self._connect_unlocked()
             if self._aio_conn is not None:
                 cur = await self._aio_conn.execute(sql, tuple(params))
                 rows = await cur.fetchall()
@@ -136,7 +154,7 @@ class SQLiteBackend(StorageBackend):
             return await asyncio.to_thread(_run)
 
     async def commit(self) -> None:
-        async with self._lock:
+        async with self._get_lock():
             if self._aio_conn is not None:
                 await self._aio_conn.commit()
             elif self._sync_conn is not None:

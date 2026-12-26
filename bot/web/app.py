@@ -331,6 +331,7 @@ def create_app() -> Any:
             "is_vercel": IS_VERCEL,
             "db_backend": DB.backend_name(),
             "db_persistent": DB.is_persistent(),
+            "db_warning": DB.storage_warning(),
             "uptime_seconds": runtime.uptime_seconds,
             "public_base_url": resolve_public_base_url(),
         })
@@ -769,6 +770,7 @@ def create_app() -> Any:
               <button class="btn btn-danger" onclick="logout()">خروج</button>
             </div>
           </div>
+          <div id="dbWarnBanner" style="display:none;background:rgba(245,158,11,0.14);border:1px solid #f59e0b;color:#fde68a;border-radius:14px;padding:12px 16px;margin-bottom:16px;font-size:13px;line-height:1.7;"></div>
           <div id="statsGrid" class="stats-grid"></div>
           <div style="display:flex;flex-wrap:wrap;gap:10px;margin-bottom:14px;">
             <button class="btn btn-primary" onclick="syncWebhook()">🔄 مزامنة الويبهوك</button>
@@ -806,6 +808,13 @@ def create_app() -> Any:
             const d = await r.json();
             currentCfg = d.config || {};
             document.getElementById('quotaInput').value = currentCfg.ai_daily_quota || 30;
+            const wb = document.getElementById('dbWarnBanner');
+            if (!d.db_persistent && d.is_vercel) {
+              wb.style.display = 'block';
+              wb.innerHTML = '⚠️ <b>تحذير عاجل: قاعدة البيانات مؤقتة (/tmp)!</b> إعدادات المستخدمين وإحصائيات الإدارة قد تختفي عند إعادة تشغيل الحاوية أو تبدّل الـ Instance.<br>الحل (60 ثانية مجاناً): 1) <b>Vercel → Storage → Create Database → Neon</b> &nbsp;|&nbsp; 2) اضغط <b>Connect</b> لربطها بالمشروع &nbsp;|&nbsp; 3) اضغط <b>Redeploy</b>.';
+            } else {
+              wb.style.display = 'none';
+            }
             const p = d.db_persistent ? 'دائمة ✅' : 'مؤقتة ⚠️';
             document.getElementById('statsGrid').innerHTML =
               `<div class="stat-tile"><div class="stat-num">${d.total_users}</div><div class="stat-lbl">المستخدمون (24س: ${d.active_24h})</div></div>`+
@@ -867,6 +876,7 @@ def create_app() -> Any:
             return JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)
         await init_db()
         ov = await get_admin_overview()
+        ov["is_vercel"] = IS_VERCEL
         if os.getenv("TELEGRAM_BOT_TOKEN"):
             ov["webhook"] = await runtime.get_webhook_status(str(request.base_url))
         else:

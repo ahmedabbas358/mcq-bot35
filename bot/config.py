@@ -8,7 +8,7 @@ import hashlib
 import hmac
 import os
 from pathlib import Path
-from typing import List, Optional, Set, Union
+from typing import List, Optional, Set, Tuple, Union
 
 Target = Union[int, str]
 
@@ -120,16 +120,51 @@ def resolve_webhook_secret(bot_token: str = "") -> str:
     return encoded[:48]
 
 
+def resolve_database_url() -> str:
+    """Resolve PostgreSQL connection URL across standard and Vercel Marketplace env var names."""
+    ordered_keys = (
+        "DATABASE_URL",
+        "POSTGRES_URL",
+        "POSTGRES_URL_NON_POOLING",
+        "POSTGRES_PRISMA_URL",
+        "NEON_DATABASE_URL",
+        "SUPABASE_DB_URL",
+        "STORAGE_POSTGRES_URL",
+        "STORAGE_DATABASE_URL",
+    )
+    for key in ordered_keys:
+        val = os.getenv(key, "").strip()
+        if val:
+            return val
+    for key in sorted(os.environ.keys()):
+        if key.endswith("_POSTGRES_URL") or key.endswith("_DATABASE_URL"):
+            val = (os.environ.get(key) or "").strip()
+            low = val.lower()
+            if low.startswith("postgres://") or low.startswith("postgresql://"):
+                return val
+    return ""
+
+
+def resolve_turso_config() -> Tuple[str, str]:
+    """Resolve Turso / LibSQL HTTP URL and auth token from environment variables."""
+    url = (
+        os.getenv("TURSO_DATABASE_URL")
+        or os.getenv("LIBSQL_URL")
+        or os.getenv("LIBSQL_DATABASE_URL")
+        or ""
+    ).strip()
+    token = (
+        os.getenv("TURSO_AUTH_TOKEN")
+        or os.getenv("LIBSQL_AUTH_TOKEN")
+        or ""
+    ).strip()
+    return url, token
+
+
 # Database & Cloud Persistence
 DB_PATH = resolve_db_path()
-DATABASE_URL = (
-    os.getenv("DATABASE_URL")
-    or os.getenv("POSTGRES_URL")
-    or os.getenv("POSTGRES_PRISMA_URL")
-    or ""
-).strip()
-TURSO_DATABASE_URL = os.getenv("TURSO_DATABASE_URL", "").strip()
-TURSO_AUTH_TOKEN = os.getenv("TURSO_AUTH_TOKEN", "").strip()
+DATABASE_URL = resolve_database_url()
+TURSO_DATABASE_URL, TURSO_AUTH_TOKEN = resolve_turso_config()
 
 # Admin, Security, Quotas & Rate Limits
 DEFAULT_OWNER_USER_ID = "1339627053"

@@ -37,7 +37,7 @@ except ImportError:
     Update = _Mock
     ContextTypes = _Mock
 
-from bot.config import BOT_MODE, BOT_VERSION, OWNER_USER_IDS, resolve_public_base_url
+from bot.config import BOT_MODE, BOT_VERSION, IS_VERCEL, OWNER_USER_IDS, resolve_public_base_url
 from bot.constants import ADMIN_PERMISSIONS
 from bot.core.formatting import esc, safe_edit, safe_reply, safe_send_message
 from bot.core.middleware import (
@@ -210,6 +210,27 @@ async def _render_admin_overview(lang: str, user_id: int = 0) -> Tuple[str, Any]
         else ("Owner 👑" if is_owner(user_id) else f"Admin 🛡 ({len(perms)}/5)")
     )
 
+    warn_block = ""
+    if IS_VERCEL and not ov["db_persistent"]:
+        if lang == "ar":
+            warn_block = (
+                "\n\n⚠️ <b>تحذير عاجل: قاعدة البيانات مؤقتة (/tmp)!</b>\n"
+                "الإعدادات والإحصائيات قد تختفي عند إعادة تشغيل الحاوية.\n"
+                "الحل (60 ثانية مجاناً):\n"
+                "1) Vercel → Storage → Create Database → Neon\n"
+                "2) Connect بالمشروع (يُضيف <code>DATABASE_URL</code> تلقائياً)\n"
+                "3) Redeploy"
+            )
+        else:
+            warn_block = (
+                "\n\n⚠️ <b>URGENT: Ephemeral SQLite (/tmp) on Vercel!</b>\n"
+                "User settings &amp; admin stats may vanish on container recycle.\n"
+                "Fix (60s free):\n"
+                "1) Vercel → Storage → Create Database → Neon\n"
+                "2) Connect to this project (auto-adds <code>DATABASE_URL</code>)\n"
+                "3) Redeploy"
+            )
+
     if lang == "ar":
         text = (
             f"🛡 <b>مركز القيادة والتحكم الشامل — v{esc(BOT_VERSION)}</b>\n"
@@ -223,6 +244,7 @@ async def _render_admin_overview(lang: str, user_id: int = 0) -> Tuple[str, Any]
             f"🛡 <b>المشرفون الإضافيون:</b> {ov['dynamic_admins']} | 📌 <b>الاشتراك الإجباري:</b> <code>{esc(fsub)}</code>\n"
             "───────────────────────\n"
             f"🚧 الصيانة: {'🔴 مفعل' if maint else '🟢 متوقف'} | 🤖 الذكاء: {'🟢 مفعل' if global_ai else '🔴 معطل'}"
+            f"{warn_block}"
         )
     else:
         text = (
@@ -237,6 +259,7 @@ async def _render_admin_overview(lang: str, user_id: int = 0) -> Tuple[str, Any]
             f"🛡 <b>Co-Admins:</b> {ov['dynamic_admins']} | 📌 <b>Force-Sub:</b> <code>{esc(fsub)}</code>\n"
             "───────────────────────\n"
             f"🚧 Maint: {'🔴 ON' if maint else '🟢 OFF'} | 🤖 AI: {'🟢 ON' if global_ai else '🔴 OFF'}"
+            f"{warn_block}"
         )
     return text, build_admin_keyboard(lang, cfg, is_owner_user=is_owner(user_id))
 
@@ -415,9 +438,13 @@ async def _render_user_detail(target_id: int, viewer_id: int, lang: str) -> Tupl
 async def _render_chats_panel(lang: str, chat_filter: str = "all", page: int = 1) -> Tuple[str, Any]:
     per_page = 8
     flt = "" if chat_filter == "all" else chat_filter
-    chats, total = await list_managed_chats(chat_type_filter=flt, limit=per_page, offset=(max(1, page) - 1) * per_page)
+    req_page = max(1, int(page))
+    chats, total = await list_managed_chats(chat_type_filter=flt, limit=per_page, offset=(req_page - 1) * per_page)
     total_pages = max(1, math.ceil(total / per_page))
-    page = max(1, min(total_pages, page))
+    clamped_page = max(1, min(total_pages, req_page))
+    if clamped_page != req_page:
+        chats, total = await list_managed_chats(chat_type_filter=flt, limit=per_page, offset=(clamped_page - 1) * per_page)
+    page = clamped_page
     if lang == "ar":
         lbl = {"all": "الكل", "group": "المجموعات", "channel": "القنوات"}.get(chat_filter, "الكل")
         text = f"🏘 <b>إدارة {lbl} — صفحة {page}/{total_pages} (الإجمالي: {total})</b>\nاضغط على أي مجموعة أو قناة للتحكم بها عن بُعد:"
@@ -512,6 +539,18 @@ async def _render_perm_editor(target_uid: int, lang: str) -> Tuple[str, Any]:
 async def _render_health_panel(lang: str) -> Tuple[str, Any]:
     st = await runtime.get_webhook_status()
     ov = await get_admin_overview()
+    warn_block = ""
+    if IS_VERCEL and not ov["db_persistent"]:
+        if lang == "ar":
+            warn_block = (
+                "\n\n⚠️ <b>تحذير: قاعدة البيانات مؤقتة (/tmp)!</b>\n"
+                "اربط Neon Postgres من: Vercel → Storage → Create Database → Neon → Connect → Redeploy"
+            )
+        else:
+            warn_block = (
+                "\n\n⚠️ <b>Warning: Ephemeral SQLite (/tmp)!</b>\n"
+                "Connect Neon Postgres via: Vercel → Storage → Create Database → Neon → Connect → Redeploy"
+            )
     if lang == "ar":
         text = (
             "🌐 <b>الصحة والويبهوك</b>\n"
@@ -522,6 +561,7 @@ async def _render_health_panel(lang: str) -> Tuple[str, Any]:
             f"• المتوقع: <code>{esc(st.get('expected_url') or 'غير مضبوط')}</code>\n"
             f"• المطابقة: {'✅' if st.get('url_matches') else '⚠️'} | المنتظرة: <b>{st.get('pending_update_count', 0)}</b>\n"
             f"• آخر خطأ: <code>{esc(st.get('last_error_message') or 'لا يوجد')}</code>"
+            f"{warn_block}"
         )
     else:
         text = (
@@ -533,6 +573,7 @@ async def _render_health_panel(lang: str) -> Tuple[str, Any]:
             f"• Expected: <code>{esc(st.get('expected_url') or 'none')}</code>\n"
             f"• Match: {'✅' if st.get('url_matches') else '⚠️'} | Pending: <b>{st.get('pending_update_count', 0)}</b>\n"
             f"• Last Error: <code>{esc(st.get('last_error_message') or 'none')}</code>"
+            f"{warn_block}"
         )
     return text, build_admin_health_keyboard(lang)
 

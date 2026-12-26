@@ -30,15 +30,15 @@ except ImportError:
 
 from bot.config import GROUP_AUTO_PARSE_MCQS
 from bot.core.formatting import esc, safe_reply
-from bot.core.middleware import enforce_guards, is_admin_async
+from bot.core.middleware import enforce_guards, is_admin_async, throttled_upsert_chat
 from bot.database import (
     fetch_random_quizzes,
     get_bot_config,
     get_group_settings,
+    get_user_settings,
     load_session,
     resolve_user_lang,
     save_quiz,
-    upsert_known_chat,
 )
 from bot.handlers.commands import run_ai_flow, send_text_reply
 from bot.i18n.texts import get_text
@@ -63,36 +63,13 @@ from bot.utils.helpers import (
     infer_lang,
     remove_bot_mentions,
     resolve_chat_title,
+    should_delete_source_message,
 )
 from bot.utils.queue_manager import enqueue_mcq, enqueue_quiz_items
 
 logger = logging.getLogger(__name__)
 
-# Throttled chat metadata sync: chat_id -> last_monotonic
-_CHAT_UPSERT_TTL = 300.0
-_chat_upsert_cache: Dict[int, float] = {}
-
-
-async def _throttled_upsert_chat(chat: object) -> None:
-    if not chat:
-        return
-    chat_id = int(getattr(chat, "id", 0) or 0)
-    if not chat_id or chat_id > 0:
-        return
-    now = time.monotonic()
-    if len(_chat_upsert_cache) > 2000:
-        _chat_upsert_cache.clear()
-    if (now - _chat_upsert_cache.get(chat_id, 0.0)) < _CHAT_UPSERT_TTL:
-        return
-    _chat_upsert_cache[chat_id] = now
-    with contextlib.suppress(Exception):
-        await upsert_known_chat(
-            chat_id=chat_id,
-            title=resolve_chat_title(chat),
-            chat_type=str(getattr(chat, "type", "") or ""),
-            username=(getattr(chat, "username", "") or "").strip().lstrip("@"),
-            is_active=True,
-        )
+_throttled_upsert_chat = throttled_upsert_chat
 
 
 async def _is_group_admin(bot, chat_id: int, user_id: int) -> bool:
@@ -466,6 +443,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     lang = await resolve_user_lang(user.id, getattr(user, "language_code", None), "") if user else "ar"
     del_source = False
+    doc_target = chat.id
     if is_channel:
         await _throttled_upsert_chat(chat)
         global_ch = (await get_bot_config("global_channel_auto_parse", "true") or "true").strip().lower() in {"1", "true", "yes", "on"}
@@ -476,7 +454,11 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     else:
         if not await enforce_guards(update, context, lang=lang):
             return
-        if chat.type in {ChatType.GROUP, ChatType.SUPERGROUP}:
+        if chat.type == ChatType.PRIVATE and user:
+            user_cfg = await get_user_settings(user.id)
+            doc_target = user_cfg.default_target or chat.id
+            del_source = should_delete_source_message(user_cfg.delete_source, chat.type, chat.id)
+        elif chat.type in {ChatType.GROUP, ChatType.SUPERGROUP}:
             await _throttled_upsert_chat(chat)
             gcfg = await get_group_settings(chat.id, title=resolve_chat_title(chat), chat_type=str(chat.type))
             if gcfg.get("admin_only") and user and not await _is_group_admin(context.bot, chat.id, user.id):
@@ -516,7 +498,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     if parsed_quizzes:
         queued = await enqueue_quiz_items(
-            target=chat.id,
+            target=doc_target,
             quizzes=parsed_quizzes,
             context=context,
             owner_user_id=user.id if user else 0,

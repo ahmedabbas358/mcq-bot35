@@ -104,6 +104,7 @@ from bot.utils.helpers import (
     humanize_ai_provider,
     humanize_ai_tool,
     humanize_delivery_mode,
+    humanize_difficulty,
     humanize_free_model,
     humanize_fun_interval,
     humanize_fun_style,
@@ -156,6 +157,7 @@ def build_settings_text(settings: UserSettings, lang: str) -> str:
         ai_model=settings.ai_model,
         ai_provider=humanize_ai_provider(settings.ai_provider, lang),
         ai_count=settings.ai_count,
+        difficulty=humanize_difficulty(getattr(settings, "difficulty", "medium"), lang),
         language=humanize_language(settings.preferred_language, lang),
         specialty=settings.ai_specialty or ("general" if lang == "en" else "عام"),
         ai_tool=humanize_ai_tool(settings.ai_tool_mode, lang),
@@ -164,6 +166,7 @@ def build_settings_text(settings: UserSettings, lang: str) -> str:
         preserve_order=humanize_toggle(PRESERVE_TARGET_ORDER, lang),
         web_preview=humanize_toggle(bool(PUBLIC_BASE_URL), lang),
         show_explanation=humanize_toggle(settings.show_explanation, lang),
+        exam_instant_explain=humanize_toggle(getattr(settings, "exam_instant_explain", True), lang),
         confirmation=humanize_toggle(settings.confirmation_message, lang),
         fun_breaks=humanize_toggle(settings.fun_breaks, lang),
         fun_interval=humanize_fun_interval(settings.fun_interval, lang),
@@ -369,6 +372,8 @@ async def stats_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if not update.effective_message or not update.effective_user:
         return
     lang = await resolve_user_lang(update.effective_user.id, update.effective_user.language_code, extract_message_text(update.effective_message))
+    if not await enforce_guards(update, context, lang=lang):
+        return
     await show_stats(update.effective_message, update.effective_user.id, lang)
 
 
@@ -376,6 +381,8 @@ async def settings_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     if not update.effective_message or not update.effective_user:
         return
     lang = await resolve_user_lang(update.effective_user.id, update.effective_user.language_code, extract_message_text(update.effective_message))
+    if not await enforce_guards(update, context, lang=lang):
+        return
     await show_settings(update.effective_message, update.effective_user.id, lang)
 
 
@@ -383,6 +390,8 @@ async def controls_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     if not update.effective_message or not update.effective_user:
         return
     lang = await resolve_user_lang(update.effective_user.id, update.effective_user.language_code, extract_message_text(update.effective_message))
+    if not await enforce_guards(update, context, lang=lang):
+        return
     await show_settings(update.effective_message, update.effective_user.id, lang)
 
 
@@ -819,6 +828,8 @@ async def ai_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         return
     raw = " ".join(context.args).strip()
     lang = await resolve_user_lang(user.id, user.language_code, raw or extract_message_text(message))
+    if not await enforce_guards(update, context, lang=lang):
+        return
     await run_ai_flow(message=message, context=context, owner_user_id=user.id, lang=lang, mode="topic", payload=raw)
 
 
@@ -831,6 +842,8 @@ async def quizify_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if not raw and message.reply_to_message:
         raw = extract_message_text(message.reply_to_message)
     lang = await resolve_user_lang(user.id, user.language_code, raw or extract_message_text(message))
+    if not await enforce_guards(update, context, lang=lang):
+        return
     await run_ai_flow(message=message, context=context, owner_user_id=user.id, lang=lang, mode="quizify", payload=raw)
 
 
@@ -843,6 +856,8 @@ async def study_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if not raw and message.reply_to_message:
         raw = extract_message_text(message.reply_to_message)
     lang = await resolve_user_lang(user.id, user.language_code, raw or extract_message_text(message))
+    if not await enforce_guards(update, context, lang=lang):
+        return
     settings = await get_user_settings(user.id)
     if not raw:
         await send_text_reply(message, build_study_text(lang), reply_markup=build_study_keyboard(lang, settings))
@@ -954,13 +969,15 @@ async def ask_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     user = update.effective_user
     if not message or not user:
         return
+    init_lang = await resolve_user_lang(user.id, user.language_code, extract_message_text(message))
+    if not await enforce_guards(update, context, lang=init_lang):
+        return
     settings = await get_user_settings(user.id)
     args = context.args or []
     if not args and message.reply_to_message:
         args = [extract_message_text(message.reply_to_message)]
     if not args:
-        lang = await resolve_user_lang(user.id, user.language_code, extract_message_text(message))
-        await send_text_reply(message, get_text("usage_ask", lang))
+        await send_text_reply(message, get_text("usage_ask", init_lang))
         return
 
     first_arg = args[0].strip().lower()
@@ -1027,6 +1044,8 @@ async def export_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if not message or not user:
         return
     lang = await resolve_user_lang(user.id, user.language_code, extract_message_text(message))
+    if not await enforce_guards(update, context, lang=lang):
+        return
 
     fmt_arg = context.args[0].lower() if context.args else ""
     if fmt_arg in {"json", "csv", "gift", "text", "txt", "moodle", "anki", "anki_tsv", "tsv", "html"}:
@@ -1100,6 +1119,8 @@ async def exam_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if not message or not user or not chat:
         return
     lang = await resolve_user_lang(user.id, user.language_code, extract_message_text(message))
+    if not await enforce_guards(update, context, lang=lang):
+        return
 
     if context.args and context.args[0].isdigit():
         await launch_exam_for_user(
@@ -1180,6 +1201,8 @@ async def leaderboard_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
     if not message or not chat:
         return
     lang = await resolve_user_lang(user.id if user else 0, getattr(user, "language_code", None), "")
+    if not await enforce_guards(update, context, lang=lang):
+        return
 
     is_group = chat.type in {ChatType.GROUP, ChatType.SUPERGROUP}
     chat_filter = chat.id if is_group else None
@@ -1241,6 +1264,8 @@ async def difficulty_handler(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if not message or not user:
         return
     lang = await resolve_user_lang(user.id, user.language_code, extract_message_text(message))
+    if not await enforce_guards(update, context, lang=lang):
+        return
     raw = " ".join(context.args).strip().lower()
     levels = {"easy": "easy", "medium": "medium", "hard": "hard", "سهل": "easy", "متوسط": "medium", "صعب": "hard", "متقدم": "hard"}
     if raw not in levels:
@@ -1277,6 +1302,8 @@ async def create_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if not message or not user or not chat:
         return
     lang = await resolve_user_lang(user.id, getattr(user, "language_code", None), "")
+    if not await enforce_guards(update, context, lang=lang):
+        return
     await start_wizard_async(user.id, chat.id, lang)
     if lang == "ar":
         prompt = (
@@ -1302,6 +1329,8 @@ async def search_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if not message:
         return
     lang = await resolve_user_lang(user.id if user else 0, getattr(user, "language_code", None), "")
+    if not await enforce_guards(update, context, lang=lang):
+        return
     query_text = " ".join(context.args).strip()
     if not query_text:
         prompt = (
@@ -1353,6 +1382,8 @@ async def mystats_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if not message or not user:
         return
     lang = await resolve_user_lang(user.id, getattr(user, "language_code", None), "")
+    if not await enforce_guards(update, context, lang=lang):
+        return
     stats = await fetch_user_exam_stats(user.id)
 
     name = esc(user.full_name or getattr(user, "username", "البطل"))

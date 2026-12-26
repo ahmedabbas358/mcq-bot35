@@ -8,6 +8,7 @@ import asyncio
 import contextlib
 import io
 import logging
+import re
 
 try:
     from telegram import Update
@@ -91,6 +92,14 @@ from bot.utils.queue_manager import enqueue_quiz_items
 logger = logging.getLogger(__name__)
 
 
+def _format_panel_html(text: str) -> str:
+    """Escape text safely for HTML parse mode while preserving `code` and *bold* markers."""
+    safe = esc(text)
+    safe = re.sub(r"`([^`\n]+)`", r"<code>\1</code>", safe)
+    safe = re.sub(r"\*([^*\n]+)\*", r"<b>\1</b>", safe)
+    return safe
+
+
 async def edit_panel(query, user_id: int, lang: str, panel: str) -> None:
     """Edit message text and keyboard according to requested sub-panel."""
     settings = await get_user_settings(user_id)
@@ -128,8 +137,9 @@ async def edit_panel(query, user_id: int, lang: str, panel: str) -> None:
         "difficulty": "🏠 الرئيسية » ⚙️ الإعدادات » 🎯 مستوى الصعوبة" if lang == "ar" else "🏠 Home » ⚙️ Settings » 🎯 Difficulty Level",
     }
     crumb = breadcrumbs.get(panel, "")
-    display_text = f"📍 *{crumb}*\n───────────────────────\n\n{text}" if crumb else text
-    await safe_edit(query, display_text, reply_markup=keyboard, parse_mode="Markdown")
+    body_html = _format_panel_html(text)
+    display_text = f"📍 <b>{esc(crumb)}</b>\n───────────────────────\n\n{body_html}" if crumb else body_html
+    await safe_edit(query, display_text, reply_markup=keyboard, parse_mode="HTML")
 
 
 async def callback_query_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -285,6 +295,7 @@ async def callback_query_handler(update: Update, context: ContextTypes.DEFAULT_T
                 from bot.database import get_group_settings
                 gcfg = await get_group_settings(cid)
                 await update_user_settings(user.id, default_target=cid, default_target_title=gcfg.get("title") or str(cid))
+            await answer_once("✅ تم حفظ الإعداد" if lang == "ar" else "✅ Setting saved", show_alert=False)
             await edit_panel(query, user.id, lang, "settings")
             return
 
@@ -385,6 +396,7 @@ async def callback_query_handler(update: Update, context: ContextTypes.DEFAULT_T
         if data == "freeai" and user:
             provider, model = select_free_ai_profile()
             updated = await update_user_settings(user.id, ai_provider=provider, ai_model=model, ai_enabled=True)
+            await answer_once("✅ تم حفظ الإعداد" if lang == "ar" else "✅ Setting saved", show_alert=False)
             await safe_edit(query, build_ai_status_text(updated, lang), reply_markup=build_ai_status_keyboard(lang, updated), parse_mode=None)
             return
 
@@ -405,13 +417,15 @@ async def callback_query_handler(update: Update, context: ContextTypes.DEFAULT_T
                 await update_user_settings(user.id, delete_source=not settings.delete_source)
             elif action == "explain":
                 await update_user_settings(user.id, show_explanation=not settings.show_explanation)
+            elif action == "exam_explain":
+                await update_user_settings(user.id, exam_instant_explain=not settings.exam_instant_explain)
             elif action == "confirm":
                 await update_user_settings(user.id, confirmation_message=not settings.confirmation_message)
             elif action == "fun":
                 await update_user_settings(user.id, fun_breaks=not settings.fun_breaks)
 
-            updated = await get_user_settings(user.id)
-            await safe_edit(query, build_settings_text(updated, lang), reply_markup=build_controls_keyboard(lang, updated), parse_mode=None)
+            await answer_once("✅ تم حفظ الإعداد" if lang == "ar" else "✅ Setting saved", show_alert=False)
+            await edit_panel(query, user.id, lang, "fun" if action == "fun" else "settings")
             return
 
         # Set parameters
@@ -419,20 +433,26 @@ async def callback_query_handler(update: Update, context: ContextTypes.DEFAULT_T
             parts = data.split(":", 2)
             if len(parts) == 3:
                 _, kind, value = parts
+                save_msg = "✅ تم الحفظ" if lang == "ar" else "✅ Saved"
                 if kind == "language" and value in {"auto", "ar", "en"}:
                     await update_user_settings(user.id, preferred_language=value)
-                    await edit_panel(query, user.id, value if value in {"ar", "en"} else lang, "language")
+                    new_lang = await resolve_user_lang(user.id, getattr(user, "language_code", None), "")
+                    await answer_once("✅ تم الحفظ" if new_lang == "ar" else "✅ Saved", show_alert=False)
+                    await edit_panel(query, user.id, new_lang, "language")
                     return
                 if kind == "delivery" and value in {"fast", "rich"}:
                     await update_user_settings(user.id, delivery_mode=value)
+                    await answer_once(save_msg, show_alert=False)
                     await edit_panel(query, user.id, lang, "delivery")
                     return
                 if kind == "share" and value in {"telegram", "web", "both"}:
                     await update_user_settings(user.id, share_mode=value)
+                    await answer_once(save_msg, show_alert=False)
                     await edit_panel(query, user.id, lang, "share")
                     return
                 if kind == "count" and value.isdigit():
                     await update_user_settings(user.id, ai_count=max(1, min(10, int(value))))
+                    await answer_once(save_msg, show_alert=False)
                     await edit_panel(query, user.id, lang, "count")
                     return
                 if kind == "provider":
@@ -443,30 +463,36 @@ async def callback_query_handler(update: Update, context: ContextTypes.DEFAULT_T
                         if provider == "ollama" and (not sugg_model or sugg_model == OPENAI_MODEL):
                             sugg_model = "qwen2.5:14b-instruct"
                         await update_user_settings(user.id, ai_provider=provider, ai_model=sugg_model, ai_enabled=True)
+                        await answer_once(save_msg, show_alert=False)
                         await edit_panel(query, user.id, lang, "providers")
                     return
                 if kind == "freemodel":
                     model = normalize_free_model(value)
                     if model:
                         await update_user_settings(user.id, ai_provider="ollama", ai_model=model, ai_enabled=True)
+                        await answer_once(save_msg, show_alert=False)
                         await edit_panel(query, user.id, lang, "freemodels")
                     return
                 if kind in {"tool", "studytool"}:
                     tool = resolve_ai_tool_choice(value)
                     if tool:
                         await update_user_settings(user.id, ai_tool_mode=tool)
+                        await answer_once(save_msg, show_alert=False)
                         await edit_panel(query, user.id, lang, "study" if kind == "studytool" else "tools")
                     return
                 if kind == "funstyle":
                     await update_user_settings(user.id, fun_style=normalize_fun_style(value))
+                    await answer_once(save_msg, show_alert=False)
                     await edit_panel(query, user.id, lang, "fun")
                     return
                 if kind == "funrate" and value.isdigit():
                     await update_user_settings(user.id, fun_interval=max(1, min(30, int(value))))
+                    await answer_once(save_msg, show_alert=False)
                     await edit_panel(query, user.id, lang, "fun")
                     return
                 if kind == "difficulty" and value in {"easy", "medium", "hard"}:
                     await update_user_settings(user.id, difficulty=value)
+                    await answer_once(save_msg, show_alert=False)
                     await edit_panel(query, user.id, lang, "difficulty")
                     return
 

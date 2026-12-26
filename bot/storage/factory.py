@@ -9,7 +9,9 @@ from bot.config import (
     DATABASE_URL,
     TURSO_AUTH_TOKEN,
     TURSO_DATABASE_URL,
+    resolve_database_url,
     resolve_db_path,
+    resolve_turso_config,
 )
 from bot.storage.base import StorageBackend
 from bot.storage.postgres_backend import PostgresBackend, postgres_driver_available
@@ -24,12 +26,16 @@ def create_storage_backend(db_path_override: Optional[str] = None) -> StorageBac
     if db_path_override:
         return SQLiteBackend(db_path_override)
 
-    if DATABASE_URL:
+    db_url = resolve_database_url() or DATABASE_URL
+    if db_url:
         if postgres_driver_available():
-            return PostgresBackend(DATABASE_URL)
+            return PostgresBackend(db_url)
         logger.warning("DATABASE_URL is set, but neither psycopg nor asyncpg is installed; falling back.")
 
-    if TURSO_DATABASE_URL and TURSO_AUTH_TOKEN:
-        return TursoBackend(TURSO_DATABASE_URL, TURSO_AUTH_TOKEN)
+    turso_url, turso_token = resolve_turso_config()
+    turso_url = turso_url or TURSO_DATABASE_URL
+    turso_token = turso_token or TURSO_AUTH_TOKEN
+    if turso_url and turso_token:
+        return TursoBackend(turso_url, turso_token)
 
     return SQLiteBackend(resolve_db_path())

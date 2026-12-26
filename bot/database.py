@@ -15,6 +15,7 @@ from bot.config import (
     AI_DEFAULT_COUNT,
     DEFAULT_AI_DAILY_QUOTA,
     DEFAULT_DELETE_SOURCE,
+    IS_VERCEL,
     OPENAI_MODEL,
     QUIZ_CONFIRMATION_MESSAGE,
     Target,
@@ -43,11 +44,18 @@ class DB:
     _db_path_override: Optional[str] = None
     _initialized: bool = False
     _init_lock: Optional[asyncio.Lock] = None
+    _init_lock_loop: Optional[asyncio.AbstractEventLoop] = None
+    _last_error: str = ""
 
     @classmethod
     def get_init_lock(cls) -> asyncio.Lock:
-        if cls._init_lock is None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if cls._init_lock is None or (loop is not None and cls._init_lock_loop is not loop):
             cls._init_lock = asyncio.Lock()
+            cls._init_lock_loop = loop
         return cls._init_lock
 
     @classmethod
@@ -78,6 +86,12 @@ class DB:
         return create_storage_backend(cls._db_path_override).is_persistent
 
     @classmethod
+    def storage_warning(cls) -> str:
+        if IS_VERCEL and not cls.is_persistent():
+            return "ephemeral_vercel_sqlite"
+        return ""
+
+    @classmethod
     async def close(cls) -> None:
         if cls._backend is not None:
             try:
@@ -88,9 +102,11 @@ class DB:
                 cls._backend = None
                 cls._initialized = False
                 cls._init_lock = None
+                cls._init_lock_loop = None
         else:
             cls._initialized = False
             cls._init_lock = None
+            cls._init_lock_loop = None
 
     @classmethod
     async def reset(cls, db_path: Optional[str] = None) -> None:
@@ -99,13 +115,40 @@ class DB:
         cls._db_path_override = db_path
         cls._initialized = False
         cls._init_lock = None
+        cls._init_lock_loop = None
+        cls._last_error = ""
+        try:
+            from bot.core.middleware import invalidate_tracking_caches
+            invalidate_tracking_caches()
+        except Exception:
+            pass
+
+
+def _row_bool(row: Dict[str, Any], key: str, default: bool) -> bool:
+    """Convert a DB column value to bool while treating SQL NULL as default."""
+    val = row.get(key)
+    if val is None:
+        return default
+    return bool(val)
+
+
+def _row_int(row: Dict[str, Any], key: str, default: int) -> int:
+    """Convert a DB column value to int while treating SQL NULL/empty as default."""
+    val = row.get(key)
+    if val is None or val == "":
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
 
 
 async def ensure_column(be: StorageBackend, table: str, column: str, definition: str) -> None:
     """Ensure a column exists on a table, adding it idempotently if missing."""
     if be.dialect == "postgres":
         row = await be.fetchone(
-            "SELECT 1 AS found FROM information_schema.columns WHERE table_name = ? AND column_name = ?",
+            "SELECT 1 AS found FROM information_schema.columns "
+            "WHERE table_schema = current_schema() AND table_name = ? AND column_name = ?",
             (table, column),
         )
         if not row:
@@ -386,6 +429,23 @@ async def _run_init_db() -> None:
     for stmt in index_sqls:
         await be.execute(stmt)
 
+    # Backfill negative chat IDs present in group_settings but missing from known_channels
+    if be.dialect == "postgres":
+        await be.execute(
+            "INSERT INTO known_channels(chat_id, title, chat_type, username, is_active, updated_at) "
+            "SELECT chat_id, COALESCE(title, ''), COALESCE(NULLIF(chat_type, ''), 'group'), "
+            "COALESCE(username, ''), COALESCE(is_active, 1), COALESCE(updated_at, 0) "
+            "FROM group_settings WHERE chat_id < 0 "
+            "ON CONFLICT (chat_id) DO NOTHING"
+        )
+    else:
+        await be.execute(
+            "INSERT OR IGNORE INTO known_channels(chat_id, title, chat_type, username, is_active, updated_at) "
+            "SELECT chat_id, COALESCE(title, ''), COALESCE(NULLIF(chat_type, ''), 'group'), "
+            "COALESCE(username, ''), COALESCE(is_active, 1), COALESCE(updated_at, 0) "
+            "FROM group_settings WHERE chat_id < 0"
+        )
+
     await be.commit()
     DB._initialized = True
     logger.info("Database initialized (backend=%s, persistent=%s)", be.backend_name, be.is_persistent)
@@ -442,23 +502,23 @@ async def get_user_settings(user_id: int) -> UserSettings:
     return UserSettings(
         default_target=deserialize_target(row.get("default_target")),
         default_target_title=row.get("default_target_title") or "",
-        delete_source=bool(row.get("delete_source")),
-        ai_enabled=bool(row.get("ai_enabled", 1)),
+        delete_source=_row_bool(row, "delete_source", DEFAULT_DELETE_SOURCE),
+        ai_enabled=_row_bool(row, "ai_enabled", True),
         ai_model=(row.get("ai_model") or OPENAI_MODEL).strip() or OPENAI_MODEL,
         ai_provider=(row.get("ai_provider") or "auto").strip().lower() or "auto",
-        ai_count=max(1, min(10, int(row.get("ai_count") or AI_DEFAULT_COUNT))),
+        ai_count=max(1, min(10, _row_int(row, "ai_count", AI_DEFAULT_COUNT))),
         preferred_language=(row.get("preferred_language") or "auto").strip().lower() or "auto",
         ai_specialty=(row.get("ai_specialty") or "").strip(),
         delivery_mode=(row.get("delivery_mode") or "rich").strip().lower() or "rich",
         share_mode=(row.get("share_mode") or "both").strip().lower() or "both",
-        show_explanation=bool(row.get("show_explanation", 1)),
-        confirmation_message=bool(row.get("confirmation_message", 1)),
+        show_explanation=_row_bool(row, "show_explanation", True),
+        confirmation_message=_row_bool(row, "confirmation_message", QUIZ_CONFIRMATION_MESSAGE),
         ai_tool_mode=(row.get("ai_tool_mode") or "quiz").strip().lower() or "quiz",
-        fun_breaks=bool(row.get("fun_breaks", 0)),
-        fun_interval=max(1, min(30, int(row.get("fun_interval") or 6))),
+        fun_breaks=_row_bool(row, "fun_breaks", False),
+        fun_interval=max(1, min(30, _row_int(row, "fun_interval", 6))),
         fun_style=(row.get("fun_style") or "mixed").strip().lower() or "mixed",
         difficulty=(row.get("difficulty") or "medium").strip().lower() or "medium",
-        exam_instant_explain=bool(row.get("exam_instant_explain", 1)),
+        exam_instant_explain=_row_bool(row, "exam_instant_explain", True),
     )
 
 
@@ -671,17 +731,25 @@ async def increment_quiz_usage(quiz_id: str) -> None:
 async def record_stats(user_id: int, target: Target, chat_type: str, title: str) -> None:
     """Record usage counters for user, target, and channels."""
     be = await DB.backend()
-    if user_id:
+    now = int(time.time())
+    if user_id and int(user_id) > 0:
+        await get_user_settings(int(user_id))
+        await be.execute(
+            "UPDATE user_settings SET last_seen=? WHERE user_id=? AND COALESCE(last_seen, 0) = 0",
+            (now, int(user_id)),
+        )
         await be.execute(
             "INSERT INTO user_stats(user_id, sent) VALUES(?, 1) "
             "ON CONFLICT(user_id) DO UPDATE SET sent=user_stats.sent+1",
-            (user_id,),
+            (int(user_id),),
         )
     target_key = serialize_target(target)
     if target_key:
         await be.execute(
             "INSERT INTO target_stats(target_id, chat_type, title, sent) VALUES(?, ?, ?, 1) "
-            "ON CONFLICT(target_id) DO UPDATE SET sent=target_stats.sent+1, chat_type=excluded.chat_type, title=excluded.title",
+            "ON CONFLICT(target_id) DO UPDATE SET sent=target_stats.sent+1, "
+            "chat_type=COALESCE(NULLIF(excluded.chat_type, ''), target_stats.chat_type), "
+            "title=COALESCE(NULLIF(excluded.title, ''), target_stats.title)",
             (target_key, chat_type, title),
         )
     if isinstance(target, int) and target < 0:
@@ -690,11 +758,7 @@ async def record_stats(user_id: int, target: Target, chat_type: str, title: str)
             "ON CONFLICT(chat_id) DO UPDATE SET sent=channel_stats.sent+1",
             (target,),
         )
-        await be.execute(
-            "INSERT INTO known_channels(chat_id, title) VALUES(?, ?) "
-            "ON CONFLICT(chat_id) DO UPDATE SET title=excluded.title",
-            (target, title),
-        )
+        await upsert_known_chat(target, title=title, chat_type=chat_type, is_active=True)
     await be.commit()
 
 
@@ -725,6 +789,8 @@ async def save_exam_result(
         (user_id, chat_id, user_name or f"User_{user_id}", score, total, percentage, duration, int(time.time())),
     )
     await be.commit()
+    if user_id and int(user_id) > 0:
+        await touch_user(int(user_id), display_name=(user_name or "").strip())
 
 
 async def fetch_leaderboard(chat_id: Optional[int] = None, limit: int = 10) -> List[Dict[str, Any]]:
@@ -1315,7 +1381,7 @@ async def list_managed_chats(
     elif flt == "group":
         clauses.append("LOWER(COALESCE(NULLIF(kc.chat_type, ''), gs.chat_type, 'group')) IN ('group', 'supergroup', '')")
     if active_only:
-        clauses.append("COALESCE(kc.is_active, 1) = 1")
+        clauses.append("COALESCE(kc.is_active, 1) = 1 AND COALESCE(gs.is_active, 1) = 1")
 
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     count_row = await be.fetchone(
@@ -1385,6 +1451,14 @@ async def get_group_settings(
                 (chat_id, title[:120], def_type, safe_user, def_del_src, def_show_buttons, def_anon, def_welcome, now),
             )
         await be.commit()
+        if int(chat_id) < 0:
+            await upsert_known_chat(
+                int(chat_id),
+                title=title,
+                chat_type=def_type,
+                username=safe_user,
+                is_active=True,
+            )
         row = await be.fetchone("SELECT * FROM group_settings WHERE chat_id=?", (chat_id,))
     if not row:
         return {
@@ -1456,7 +1530,16 @@ async def update_group_settings(chat_id: int, **kwargs: Any) -> Dict[str, Any]:
     be = await DB.backend()
     await be.execute(f"UPDATE group_settings SET {', '.join(fields)} WHERE chat_id=?", tuple(values))
     await be.commit()
-    return await get_group_settings(chat_id)
+    updated = await get_group_settings(chat_id)
+    if int(chat_id) < 0:
+        await upsert_known_chat(
+            int(chat_id),
+            title=updated.get("title", ""),
+            chat_type=updated.get("chat_type", ""),
+            username=updated.get("username", ""),
+            is_active=bool(updated.get("is_active", True)),
+        )
+    return updated
 
 
 # ---------------- Live Group Poll Scoring & Analytics ---------------- #
@@ -1497,6 +1580,8 @@ async def record_poll_answer(
     """Score a Telegram PollAnswer against published_polls and update group_scores + streaks."""
     if not poll_id or not user_id:
         return {"tracked": False}
+    if int(user_id) > 0:
+        await touch_user(int(user_id), display_name=(user_name or "").strip())
     be = await DB.backend()
     poll_row = await be.fetchone(
         "SELECT chat_id, correct_option, quiz_id FROM published_polls WHERE poll_id=?",
@@ -1793,17 +1878,26 @@ async def get_admin_overview() -> Dict[str, Any]:
 
     async def _count(sql: str, params: Tuple[Any, ...] = ()) -> int:
         row = await be.fetchone(sql, params)
-        return int(list(row.values())[0]) if row else 0
+        if not row:
+            return 0
+        val = next(iter(row.values()), 0)
+        return int(val or 0)
 
     cfg = await get_all_bot_config()
     total_channels_only = await _count(
-        "SELECT COUNT(*) FROM known_channels WHERE LOWER(chat_type) = 'channel'"
+        "SELECT COUNT(*) FROM known_channels kc "
+        "LEFT JOIN group_settings gs ON kc.chat_id = gs.chat_id "
+        "WHERE LOWER(COALESCE(NULLIF(kc.chat_type, ''), gs.chat_type, '')) = 'channel'"
     )
     total_groups_only = await _count(
-        "SELECT COUNT(*) FROM known_channels WHERE LOWER(COALESCE(chat_type, 'group')) IN ('group', 'supergroup', '')"
+        "SELECT COUNT(*) FROM known_channels kc "
+        "LEFT JOIN group_settings gs ON kc.chat_id = gs.chat_id "
+        "WHERE LOWER(COALESCE(NULLIF(kc.chat_type, ''), gs.chat_type, 'group')) IN ('group', 'supergroup', '')"
     )
     active_chats = await _count(
-        "SELECT COUNT(*) FROM known_channels WHERE COALESCE(is_active, 1) = 1"
+        "SELECT COUNT(*) FROM known_channels kc "
+        "LEFT JOIN group_settings gs ON kc.chat_id = gs.chat_id "
+        "WHERE COALESCE(kc.is_active, 1) = 1 AND COALESCE(gs.is_active, 1) = 1"
     )
     return {
         "total_users": await _count("SELECT COUNT(*) FROM user_settings"),
@@ -1823,6 +1917,7 @@ async def get_admin_overview() -> Dict[str, Any]:
         "active_sessions": await _count("SELECT COUNT(*) FROM active_sessions WHERE expires_at > ?", (now,)),
         "db_backend": be.backend_name,
         "db_persistent": be.is_persistent,
+        "db_warning": DB.storage_warning(),
         "config": cfg,
     }
 

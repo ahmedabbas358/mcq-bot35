@@ -1,6 +1,13 @@
 # دليل نشر وتشغيل MCQ Bot 35 v3.0 على Vercel لمدة 24 ساعة (Webhook)
 
-يعمل البوت في الإصدار **v3.0** بمعمارية **FastAPI Serverless Webhook** مصممة خصيصاً لـ **Vercel Fluid Compute** لتعمل 24/7 بدون انقطاع أو نوم (No Cold Polling Loops).
+يعمل البوت في الإصدار **v4.1** بمعمارية **FastAPI Serverless Webhook** مصممة خصيصاً لـ **Vercel Fluid Compute** لتعمل 24/7 بدون انقطاع أو نوم (No Cold Polling Loops).
+
+> **تنبيه هام جداً لحفظ إعدادات المستخدمين وإحصائيات الإدارة بشكل دائم:**
+> بدون قاعدة بيانات سحابية، يعمل Vercel على ملف SQLite مؤقت داخل `/tmp` تُمسح بياناته عند إعادة تشغيل الحاوية أو تبدّل الـ Instance.
+> **الربط بـ 3 نقرات مجاناً عبر Neon Postgres (دقيقة واحدة):**
+> 1. افتح المشروع في Vercel → تبويب **Storage** → **Create Database** → اختر **Neon** (خطة مجانية).
+> 2. اضغط **Connect** لربطه بهذا المشروع (سيضيف `DATABASE_URL` / `POSTGRES_URL` تلقائياً — والبوت يكتشفهما ديناميكياً).
+> 3. اضغط **Redeploy** ثم تحقق من `https://YOUR-DOMAIN.vercel.app/api/health` لتتأكد أن `"db_persistent": true` و `"db_warning": ""`.
 
 ---
 

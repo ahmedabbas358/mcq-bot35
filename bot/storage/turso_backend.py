@@ -70,10 +70,14 @@ class TursoBackend(StorageBackend):
         self.endpoint = _normalize_turso_url(database_url)
         self.auth_token = auth_token.strip()
         self._client: Optional[Any] = None
+        self._client_loop: Optional[asyncio.AbstractEventLoop] = None
 
     async def connect(self) -> None:
-        if httpx is not None and self._client is None:
-            self._client = httpx.AsyncClient(timeout=15.0)
+        if httpx is not None:
+            loop = asyncio.get_running_loop()
+            if self._client is None or self._client_loop is not loop:
+                self._client = httpx.AsyncClient(timeout=15.0)
+                self._client_loop = loop
         logger.info("Turso HTTP backend configured for %s", self.endpoint)
 
     async def close(self) -> None:
@@ -84,6 +88,7 @@ class TursoBackend(StorageBackend):
                 logger.warning("Error closing Turso HTTP client: %s", exc)
             finally:
                 self._client = None
+                self._client_loop = None
 
     async def _pipeline(self, sql: str, params: Sequence[Any] = ()) -> Dict[str, Any]:
         payload = {
@@ -102,25 +107,40 @@ class TursoBackend(StorageBackend):
             "Authorization": f"Bearer {self.auth_token}",
             "Content-Type": "application/json",
         }
-        if httpx is not None:
-            if self._client is None:
-                await self.connect()
-            assert self._client is not None
-            resp = await self._client.post(self.endpoint, json=payload, headers=headers)
-            resp.raise_for_status()
-            data = resp.json()
-        else:
-            def _post_urllib() -> Dict[str, Any]:
-                req = urllib.request.Request(
-                    self.endpoint,
-                    data=json.dumps(payload).encode("utf-8"),
-                    headers=headers,
-                    method="POST",
-                )
-                with urllib.request.urlopen(req, timeout=15) as r:
-                    return json.loads(r.read().decode("utf-8"))
+        data: Dict[str, Any] = {}
+        for attempt in range(2):
+            try:
+                if httpx is not None:
+                    loop = asyncio.get_running_loop()
+                    if self._client is None or self._client_loop is not loop:
+                        await self.connect()
+                    assert self._client is not None
+                    resp = await self._client.post(self.endpoint, json=payload, headers=headers)
+                    resp.raise_for_status()
+                    data = resp.json()
+                else:
+                    def _post_urllib() -> Dict[str, Any]:
+                        req = urllib.request.Request(
+                            self.endpoint,
+                            data=json.dumps(payload).encode("utf-8"),
+                            headers=headers,
+                            method="POST",
+                        )
+                        with urllib.request.urlopen(req, timeout=15) as r:
+                            return json.loads(r.read().decode("utf-8"))
 
-            data = await asyncio.to_thread(_post_urllib)
+                    data = await asyncio.to_thread(_post_urllib)
+                break
+            except Exception as exc:
+                transient_types: tuple = (ConnectionError, OSError)
+                if httpx is not None:
+                    transient_types = transient_types + (httpx.TransportError,)
+                if attempt == 0 and isinstance(exc, transient_types):
+                    logger.warning("Turso transient transport error (%s); retrying once.", exc)
+                    self._client = None
+                    self._client_loop = None
+                    continue
+                raise
 
         results = data.get("results") or []
         if not results:

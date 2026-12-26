@@ -207,6 +207,14 @@ def build_controls_keyboard(lang: str, settings: UserSettings) -> InlineKeyboard
             InlineKeyboardButton("📢 هدف النشر" if is_ar else "📢 Publish Target", callback_data="panel:targets"),
         ],
         [
+            InlineKeyboardButton(
+                f"⚡ شرح الاختبار الفوري: {humanize_toggle(getattr(settings, 'exam_instant_explain', True), lang)}"
+                if is_ar
+                else f"⚡ Exam Instant Explain: {humanize_toggle(getattr(settings, 'exam_instant_explain', True), lang)}",
+                callback_data="toggle:exam_explain",
+            ),
+        ],
+        [
             InlineKeyboardButton("« الرئيسية" if is_ar else "« Home", callback_data="home"),
         ],
     ])
@@ -349,10 +357,10 @@ def build_fun_keyboard(lang: str, settings: UserSettings) -> InlineKeyboardMarku
             InlineKeyboardButton(_selected_label("نصائح 📚" if is_ar else "Study 📚", cur_style == "study"), callback_data="set:funstyle:study"),
         ],
         [
-            InlineKeyboardButton("كل 4 ⏱" if is_ar else "Every 4", callback_data="set:funrate:4"),
-            InlineKeyboardButton("كل 6 ⏱" if is_ar else "Every 6", callback_data="set:funrate:6"),
-            InlineKeyboardButton("كل 10 ⏱" if is_ar else "Every 10", callback_data="set:funrate:10"),
-            InlineKeyboardButton("كل 15 ⏱" if is_ar else "Every 15", callback_data="set:funrate:15"),
+            InlineKeyboardButton(_selected_label("كل 4 ⏱" if is_ar else "Every 4", settings.fun_interval == 4), callback_data="set:funrate:4"),
+            InlineKeyboardButton(_selected_label("كل 6 ⏱" if is_ar else "Every 6", settings.fun_interval == 6), callback_data="set:funrate:6"),
+            InlineKeyboardButton(_selected_label("كل 10 ⏱" if is_ar else "Every 10", settings.fun_interval == 10), callback_data="set:funrate:10"),
+            InlineKeyboardButton(_selected_label("كل 15 ⏱" if is_ar else "Every 15", settings.fun_interval == 15), callback_data="set:funrate:15"),
         ],
         [InlineKeyboardButton("« رجوع" if is_ar else "« Back", callback_data="panel:settings")],
     ]

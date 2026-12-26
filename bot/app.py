@@ -24,6 +24,7 @@ try:
         InlineQueryHandler,
         MessageHandler,
         PollAnswerHandler,
+        TypeHandler,
         filters,
     )
 except ImportError:
@@ -39,6 +40,7 @@ except ImportError:
     InlineQueryHandler = None
     MessageHandler = None
     PollAnswerHandler = None
+    TypeHandler = None
     filters = None
 
 from bot.config import (
@@ -50,6 +52,7 @@ from bot.config import (
     OWNER_USER_IDS,
     get_bot_token,
 )
+from bot.core.middleware import track_activity_middleware
 from bot.database import DB, init_db, list_bot_admins, log_audit_event, run_maintenance_cleanup
 from bot.handlers import (
     addadmin_handler,
@@ -348,6 +351,10 @@ def build_application(for_webhook: bool = False):
     if hasattr(builder, "write_timeout"):
         builder = builder.write_timeout(60.0)
     app = builder.build()
+
+    # Global Activity Tracking (runs before all handlers without blocking them)
+    if TypeHandler is not None and Update is not None:
+        app.add_handler(TypeHandler(Update, track_activity_middleware), group=-1)
 
     # Core Navigation & Info Commands
     app.add_handler(CommandHandler("start", start_handler))

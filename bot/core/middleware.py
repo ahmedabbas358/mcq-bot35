@@ -35,8 +35,10 @@ from bot.database import (
     is_user_vip,
     list_bot_admins,
     touch_user,
+    upsert_known_chat,
 )
 from bot.i18n.texts import get_text
+from bot.utils.helpers import resolve_chat_title
 
 logger = logging.getLogger(__name__)
 
@@ -47,12 +49,22 @@ _dynamic_admin_perms: Dict[int, Set[str]] = {}
 _dynamic_admins_loaded_at: float = 0.0
 
 # Throttled touch_user cache: user_id -> last_touch_monotonic
-_TOUCH_TTL = 60.0
+_TOUCH_TTL = 30.0
 _touch_cache: Dict[int, float] = {}
+
+# Throttled chat metadata sync cache: chat_id -> last_upsert_monotonic
+_CHAT_UPSERT_TTL = 120.0
+_chat_upsert_cache: Dict[int, float] = {}
 
 # Force-subscribe cache: (user_id, channel) -> (allowed, expires_at_monotonic)
 _FORCESUB_TTL = 300.0
 _forcesub_cache: Dict[Tuple[int, str], Tuple[bool, float]] = {}
+
+
+def invalidate_tracking_caches() -> None:
+    """Clear user/chat activity tracking caches (e.g. on DB reset or switch)."""
+    _touch_cache.clear()
+    _chat_upsert_cache.clear()
 
 
 class RateLimiter:
@@ -196,19 +208,86 @@ async def get_admin_permissions_async(user_id: Optional[int]) -> Set[str]:
 
 
 async def _throttled_touch_user(user_id: int, display_name: str, username: str) -> None:
+    if not user_id or int(user_id) <= 0:
+        return
+    uid = int(user_id)
     now = time.monotonic()
     if len(_touch_cache) > 5000:
         cutoff = now - _TOUCH_TTL
-        for k in [uid for uid, ts in _touch_cache.items() if ts < cutoff]:
+        for k in [k_uid for k_uid, ts in _touch_cache.items() if ts < cutoff]:
             _touch_cache.pop(k, None)
         if len(_touch_cache) > 5000:
             _touch_cache.clear()
-    last = _touch_cache.get(user_id, 0.0)
-    if (now - last) < _TOUCH_TTL:
+    last = _touch_cache.get(uid, 0.0)
+    if last > 0.0 and (now - last) < _TOUCH_TTL:
         return
-    _touch_cache[user_id] = now
-    with contextlib.suppress(Exception):
-        await touch_user(user_id, display_name=display_name, username=username)
+    try:
+        await touch_user(uid, display_name=display_name, username=username)
+        _touch_cache[uid] = now
+    except Exception as exc:
+        logger.warning("Failed to touch user %s: %s", uid, exc)
+
+
+async def throttled_upsert_chat(chat: object) -> None:
+    """Throttled upsert of negative group/supergroup/channel metadata after DB write success."""
+    if not chat:
+        return
+    chat_id = int(getattr(chat, "id", 0) or 0)
+    if not chat_id or chat_id > 0:
+        return
+    chat_type = str(getattr(chat, "type", "") or "").strip().lower()
+    if chat_type and chat_type not in {"group", "supergroup", "channel"}:
+        return
+    now = time.monotonic()
+    if len(_chat_upsert_cache) > 2000:
+        cutoff = now - _CHAT_UPSERT_TTL
+        for k in [cid for cid, ts in _chat_upsert_cache.items() if ts < cutoff]:
+            _chat_upsert_cache.pop(k, None)
+        if len(_chat_upsert_cache) > 2000:
+            _chat_upsert_cache.clear()
+    last = _chat_upsert_cache.get(chat_id, 0.0)
+    if last > 0.0 and (now - last) < _CHAT_UPSERT_TTL:
+        return
+    try:
+        await upsert_known_chat(
+            chat_id=chat_id,
+            title=resolve_chat_title(chat),
+            chat_type=chat_type,
+            username=(getattr(chat, "username", "") or "").strip().lstrip("@"),
+            is_active=True,
+        )
+        _chat_upsert_cache[chat_id] = now
+    except Exception as exc:
+        logger.warning("Failed to upsert known chat %s: %s", chat_id, exc)
+
+
+async def track_activity_middleware(update: object, context: object = None) -> None:
+    """Global PTB group=-1 middleware ensuring every user and chat interaction is tracked."""
+    try:
+        user = getattr(update, "effective_user", None)
+        if user is None:
+            poll_answer = getattr(update, "poll_answer", None)
+            if poll_answer is not None:
+                user = getattr(poll_answer, "user", None)
+        if user is not None and not getattr(user, "is_bot", False):
+            uid = int(getattr(user, "id", 0) or 0)
+            if uid > 0:
+                display_name = getattr(user, "full_name", "") or ""
+                username = getattr(user, "username", "") or ""
+                await _throttled_touch_user(uid, display_name=display_name, username=username)
+
+        chat = getattr(update, "effective_chat", None)
+        if chat is not None:
+            chat_id = int(getattr(chat, "id", 0) or 0)
+            chat_type = str(getattr(chat, "type", "") or "").strip().lower()
+            if chat_id < 0 and chat_type in {"group", "supergroup", "channel"}:
+                my_cm = getattr(update, "my_chat_member", None)
+                new_member = getattr(my_cm, "new_chat_member", None) if my_cm is not None else None
+                new_status = str(getattr(new_member, "status", "") or "").strip().lower()
+                if new_status not in {"left", "kicked"}:
+                    await throttled_upsert_chat(chat)
+    except Exception as exc:
+        logger.warning("track_activity_middleware error: %s", exc)
 
 
 async def check_force_subscribe(bot: object, user_id: int) -> Tuple[bool, str]:
