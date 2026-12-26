@@ -35,14 +35,17 @@ class BotRuntime:
 
     def __init__(self) -> None:
         self._lock: Optional[asyncio.Lock] = None
+        self._lock_loop: Optional[asyncio.AbstractEventLoop] = None
         self._app: Optional[Any] = None
         self._initialized: bool = False
         self._started_at: float = time.time()
         self._bot_username: str = ""
 
     def _get_lock(self) -> asyncio.Lock:
-        if self._lock is None:
+        loop = asyncio.get_running_loop()
+        if self._lock is None or self._lock_loop is not loop:
             self._lock = asyncio.Lock()
+            self._lock_loop = loop
         return self._lock
 
     @property
@@ -64,10 +67,17 @@ class BotRuntime:
             app = build_application(for_webhook=True)
             await app.initialize()
             with contextlib.suppress(Exception):
-                me = await app.bot.get_me()
-                self._bot_username = (me.username or "").strip().lstrip("@")
-                app.bot_data["bot_username"] = self._bot_username
-                app.bot_data["bot_id"] = me.id
+                username = (getattr(app.bot, "username", None) or "").strip().lstrip("@")
+                bot_id = getattr(app.bot, "id", None)
+                if not username or not bot_id:
+                    me = await app.bot.get_me()
+                    username = (getattr(me, "username", "") or "").strip().lstrip("@")
+                    bot_id = getattr(me, "id", None)
+                if username:
+                    self._bot_username = username
+                    app.bot_data["bot_username"] = username
+                if bot_id:
+                    app.bot_data["bot_id"] = bot_id
             self._app = app
             self._initialized = True
             logger.info("BotRuntime initialized for serverless webhook processing")

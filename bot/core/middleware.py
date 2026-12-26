@@ -31,8 +31,7 @@ from bot.constants import ADMIN_PERMISSIONS
 from bot.database import (
     get_bot_config,
     get_group_settings,
-    is_user_banned,
-    is_user_vip,
+    get_user_guard_flags,
     list_bot_admins,
     touch_user,
     upsert_known_chat,
@@ -376,10 +375,12 @@ async def enforce_guards(
     if await is_admin_async(user_id):
         return True
 
+    banned, vip = False, False
     with contextlib.suppress(Exception):
-        if await is_user_banned(user_id):
-            await _notify_block(update, get_text("user_banned", lang), is_callback)
-            return False
+        banned, vip = await get_user_guard_flags(user_id)
+    if banned:
+        await _notify_block(update, get_text("user_banned", lang), is_callback)
+        return False
 
     with contextlib.suppress(Exception):
         maint = (await get_bot_config("maintenance_mode", "false") or "false").strip().lower()
@@ -398,10 +399,6 @@ async def enforce_guards(
             gcfg = await get_group_settings(int(chat.id))
             if not gcfg.get("enabled", True):
                 return False
-
-    vip = False
-    with contextlib.suppress(Exception):
-        vip = await is_user_vip(user_id)
 
     # Allow fsub verification callback to pass through
     if is_callback:

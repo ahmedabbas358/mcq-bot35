@@ -36,6 +36,35 @@ from bot.utils.helpers import (
 
 logger = logging.getLogger(__name__)
 
+SCHEMA_VERSION = "4.1.0-v2"
+_BOT_CONFIG_CACHE_TTL = 15.0
+_bot_config_raw_cache: Optional[Dict[str, str]] = None
+_bot_config_loaded_at: float = 0.0
+
+
+def invalidate_bot_config_cache() -> None:
+    """Invalidate the in-memory bot_config TTL cache."""
+    global _bot_config_raw_cache, _bot_config_loaded_at
+    _bot_config_raw_cache = None
+    _bot_config_loaded_at = 0.0
+
+
+def _default_bot_config() -> Dict[str, str]:
+    return {
+        "maintenance_mode": "false",
+        "maintenance_reason": "",
+        "global_ai_enabled": "true",
+        "global_group_auto_parse": "true",
+        "global_channel_auto_parse": "true",
+        "global_protect_content": "false",
+        "force_sub_channel": "",
+        "notify_owner_new_chat": "true",
+        "custom_start_banner": "",
+        "custom_help_footer": "",
+        "default_signature": "",
+        "ai_daily_quota": str(DEFAULT_AI_DAILY_QUOTA),
+    }
+
 
 class DB:
     """Async database singleton managing the active StorageBackend."""
@@ -103,10 +132,12 @@ class DB:
                 cls._initialized = False
                 cls._init_lock = None
                 cls._init_lock_loop = None
+                invalidate_bot_config_cache()
         else:
             cls._initialized = False
             cls._init_lock = None
             cls._init_lock_loop = None
+            invalidate_bot_config_cache()
 
     @classmethod
     async def reset(cls, db_path: Optional[str] = None) -> None:
@@ -117,9 +148,16 @@ class DB:
         cls._init_lock = None
         cls._init_lock_loop = None
         cls._last_error = ""
+        invalidate_bot_config_cache()
         try:
-            from bot.core.middleware import invalidate_tracking_caches
+            from bot.core.middleware import (
+                invalidate_admin_cache,
+                invalidate_forcesub_cache,
+                invalidate_tracking_caches,
+            )
             invalidate_tracking_caches()
+            invalidate_admin_cache()
+            invalidate_forcesub_cache()
         except Exception:
             pass
 
@@ -195,11 +233,25 @@ async def init_db(force: bool = False) -> None:
     async with DB.get_init_lock():
         if DB._initialized and not force:
             return
-        await _run_init_db()
+        await _run_init_db(force=force)
 
 
-async def _run_init_db() -> None:
+async def _run_init_db(force: bool = False) -> None:
     be = await DB.backend()
+    if not force:
+        try:
+            ver_row = await be.fetchone("SELECT value FROM bot_config WHERE key=?", ("_schema_version",))
+            if ver_row and str(ver_row.get("value") or "") == SCHEMA_VERSION:
+                DB._initialized = True
+                logger.info(
+                    "Database schema up to date (version=%s, backend=%s, persistent=%s)",
+                    SCHEMA_VERSION,
+                    be.backend_name,
+                    be.is_persistent,
+                )
+                return
+        except Exception:
+            pass
     id_col = "BIGINT" if be.dialect == "postgres" else "INTEGER"
     serial_pk = "BIGSERIAL PRIMARY KEY" if be.dialect == "postgres" else "INTEGER PRIMARY KEY AUTOINCREMENT"
 
@@ -409,8 +461,23 @@ async def _run_init_db() -> None:
         ("group_settings", "is_active", "INTEGER DEFAULT 1"),
         ("bot_admins", "permissions", 'TEXT DEFAULT \'["users","chats","broadcast","bank","system"]\''),
     ]
+    if be.dialect == "postgres":
+        col_rows = await be.fetchall(
+            "SELECT table_name, column_name FROM information_schema.columns "
+            "WHERE table_schema = current_schema()"
+        )
+        existing_cols = {(str(r["table_name"]), str(r["column_name"])) for r in col_rows}
+    else:
+        existing_cols = set()
+        for tbl in dict.fromkeys(t for t, _, _ in migrations):
+            rows = await be.fetchall(f"PRAGMA table_info({tbl})")
+            for r in rows:
+                existing_cols.add((tbl, str(r["name"])))
+
     for table, col, defn in migrations:
-        await ensure_column(be, table, col, defn)
+        if (table, col) not in existing_cols:
+            await be.execute(f"ALTER TABLE {table} ADD COLUMN {col} {defn}")
+            existing_cols.add((table, col))
 
     # Performance indexes
     index_sqls = [
@@ -446,9 +513,22 @@ async def _run_init_db() -> None:
             "FROM group_settings WHERE chat_id < 0"
         )
 
+    now = int(time.time())
+    if be.dialect == "postgres":
+        await be.execute(
+            "INSERT INTO bot_config(key, value, updated_at) VALUES (?, ?, ?) "
+            "ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value, updated_at=EXCLUDED.updated_at",
+            ("_schema_version", SCHEMA_VERSION, now),
+        )
+    else:
+        await be.execute(
+            "INSERT OR REPLACE INTO bot_config(key, value, updated_at) VALUES (?, ?, ?)",
+            ("_schema_version", SCHEMA_VERSION, now),
+        )
+    invalidate_bot_config_cache()
     await be.commit()
     DB._initialized = True
-    logger.info("Database initialized (backend=%s, persistent=%s)", be.backend_name, be.is_persistent)
+    logger.info("Database initialized (backend=%s, persistent=%s, version=%s)", be.backend_name, be.is_persistent, SCHEMA_VERSION)
 
 
 async def get_user_settings(user_id: int) -> UserSettings:
@@ -733,15 +813,28 @@ async def record_stats(user_id: int, target: Target, chat_type: str, title: str)
     be = await DB.backend()
     now = int(time.time())
     if user_id and int(user_id) > 0:
-        await get_user_settings(int(user_id))
+        uid = int(user_id)
         await be.execute(
-            "UPDATE user_settings SET last_seen=? WHERE user_id=? AND COALESCE(last_seen, 0) = 0",
-            (now, int(user_id)),
+            "INSERT INTO user_settings("
+            "user_id, default_target, default_target_title, delete_source, ai_enabled, ai_model, ai_provider, "
+            "ai_count, preferred_language, ai_specialty, delivery_mode, share_mode, show_explanation, "
+            "confirmation_message, ai_tool_mode, fun_breaks, fun_interval, fun_style, difficulty, exam_instant_explain, last_seen"
+            ") VALUES (?, NULL, '', ?, 1, ?, 'auto', ?, 'auto', '', 'rich', 'both', 1, ?, 'quiz', 0, 6, 'mixed', 'medium', 1, ?) "
+            "ON CONFLICT(user_id) DO UPDATE SET "
+            "last_seen = CASE WHEN COALESCE(user_settings.last_seen, 0) = 0 THEN EXCLUDED.last_seen ELSE user_settings.last_seen END",
+            (
+                uid,
+                1 if DEFAULT_DELETE_SOURCE else 0,
+                OPENAI_MODEL,
+                AI_DEFAULT_COUNT,
+                1 if QUIZ_CONFIRMATION_MESSAGE else 0,
+                now,
+            ),
         )
         await be.execute(
             "INSERT INTO user_stats(user_id, sent) VALUES(?, 1) "
             "ON CONFLICT(user_id) DO UPDATE SET sent=user_stats.sent+1",
-            (int(user_id),),
+            (uid,),
         )
     target_key = serialize_target(target)
     if target_key:
@@ -963,17 +1056,38 @@ async def claim_update_id(update_id: int) -> bool:
 
 # ---------------- Global Bot Configuration ---------------- #
 
-async def get_bot_config(key: str, default: Optional[str] = None) -> Optional[str]:
-    """Read a global configuration value from bot_config."""
+async def _load_bot_config_raw() -> Dict[str, str]:
+    """Load non-internal bot_config keys with a short in-memory TTL cache."""
+    global _bot_config_raw_cache, _bot_config_loaded_at
+    now_mono = time.monotonic()
+    if _bot_config_raw_cache is not None and (now_mono - _bot_config_loaded_at) < _BOT_CONFIG_CACHE_TTL:
+        return _bot_config_raw_cache
     be = await DB.backend()
-    row = await be.fetchone("SELECT value FROM bot_config WHERE key=?", (key,))
-    if not row:
-        return default
-    return row.get("value")
+    rows = await be.fetchall("SELECT key, value FROM bot_config")
+    data: Dict[str, str] = {}
+    for row in rows:
+        k = str(row["key"])
+        if not k.startswith("_"):
+            data[k] = str(row["value"] or "")
+    _bot_config_raw_cache = data
+    _bot_config_loaded_at = now_mono
+    return data
+
+
+async def get_bot_config(key: str, default: Optional[str] = None) -> Optional[str]:
+    """Read a global configuration value from bot_config (cached for 15s for public keys)."""
+    if key.startswith("_"):
+        be = await DB.backend()
+        row = await be.fetchone("SELECT value FROM bot_config WHERE key=?", (key,))
+        if not row:
+            return default
+        return row.get("value")
+    raw = await _load_bot_config_raw()
+    return raw[key] if key in raw else default
 
 
 async def set_bot_config(key: str, value: Any) -> None:
-    """Persist a global configuration value into bot_config."""
+    """Persist a global configuration value into bot_config and invalidate cache."""
     be = await DB.backend()
     now = int(time.time())
     str_val = "true" if value is True else ("false" if value is False else str(value))
@@ -989,46 +1103,62 @@ async def set_bot_config(key: str, value: Any) -> None:
             (key, str_val, now),
         )
     await be.commit()
+    invalidate_bot_config_cache()
 
 
 async def get_all_bot_config() -> Dict[str, str]:
     """Return all global bot config key/value pairs with sensible defaults."""
-    be = await DB.backend()
-    rows = await be.fetchall("SELECT key, value FROM bot_config")
-    cfg = {
-        "maintenance_mode": "false",
-        "maintenance_reason": "",
-        "global_ai_enabled": "true",
-        "global_group_auto_parse": "true",
-        "global_channel_auto_parse": "true",
-        "global_protect_content": "false",
-        "force_sub_channel": "",
-        "notify_owner_new_chat": "true",
-        "custom_start_banner": "",
-        "custom_help_footer": "",
-        "default_signature": "",
-        "ai_daily_quota": str(DEFAULT_AI_DAILY_QUOTA),
-    }
-    for row in rows:
-        cfg[str(row["key"])] = str(row["value"] or "")
+    raw = await _load_bot_config_raw()
+    cfg = _default_bot_config()
+    for k, v in raw.items():
+        cfg[k] = str(v or "")
     return cfg
 
 
 # ---------------- User Tracking, Moderation & Quotas ---------------- #
 
 async def touch_user(user_id: int, display_name: str = "", username: str = "") -> None:
-    """Ensure user row exists and update last_seen/display info."""
+    """Ensure user row exists and update last_seen/display info in a single UPSERT."""
     if not user_id:
         return
-    await get_user_settings(user_id)
     be = await DB.backend()
     now = int(time.time())
+    safe_name = display_name.strip()[:120]
+    safe_user = username.strip()[:64]
     await be.execute(
-        "UPDATE user_settings SET last_seen=?, display_name=COALESCE(NULLIF(?, ''), display_name), "
-        "username=COALESCE(NULLIF(?, ''), username) WHERE user_id=?",
-        (now, display_name.strip()[:120], username.strip()[:64], user_id),
+        "INSERT INTO user_settings("
+        "user_id, default_target, default_target_title, delete_source, ai_enabled, ai_model, ai_provider, "
+        "ai_count, preferred_language, ai_specialty, delivery_mode, share_mode, show_explanation, "
+        "confirmation_message, ai_tool_mode, fun_breaks, fun_interval, fun_style, difficulty, exam_instant_explain, "
+        "display_name, username, last_seen"
+        ") VALUES (?, NULL, '', ?, 1, ?, 'auto', ?, 'auto', '', 'rich', 'both', 1, ?, 'quiz', 0, 6, 'mixed', 'medium', 1, ?, ?, ?) "
+        "ON CONFLICT(user_id) DO UPDATE SET "
+        "last_seen=EXCLUDED.last_seen, "
+        "display_name=COALESCE(NULLIF(EXCLUDED.display_name, ''), user_settings.display_name), "
+        "username=COALESCE(NULLIF(EXCLUDED.username, ''), user_settings.username)",
+        (
+            int(user_id),
+            1 if DEFAULT_DELETE_SOURCE else 0,
+            OPENAI_MODEL,
+            AI_DEFAULT_COUNT,
+            1 if QUIZ_CONFIRMATION_MESSAGE else 0,
+            safe_name,
+            safe_user,
+            now,
+        ),
     )
     await be.commit()
+
+
+async def get_user_guard_flags(user_id: int) -> Tuple[bool, bool]:
+    """Return (is_banned, is_vip) for a user in a single query."""
+    if not user_id:
+        return False, False
+    be = await DB.backend()
+    row = await be.fetchone("SELECT is_banned, is_vip FROM user_settings WHERE user_id=?", (int(user_id),))
+    if not row:
+        return False, False
+    return bool(row.get("is_banned")), bool(row.get("is_vip"))
 
 
 async def set_user_ban(user_id: int, banned: bool) -> None:
@@ -1118,18 +1248,21 @@ async def get_user_detail(user_id: int) -> Optional[Dict[str, Any]]:
     )
     if not row:
         return None
-    q_row = await be.fetchone("SELECT COUNT(*) AS cnt FROM quizzes WHERE user_id=?", (int(user_id),))
-    e_row = await be.fetchone(
-        "SELECT COUNT(*) AS cnt, COALESCE(AVG(percentage), 0) AS avg_pct FROM exam_results WHERE user_id=?",
-        (int(user_id),),
-    )
     day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    ai_row = await be.fetchone("SELECT count FROM ai_usage_daily WHERE user_id=? AND day=?", (int(user_id), day))
+    uid = int(user_id)
+    agg = await be.fetchone(
+        "SELECT "
+        "(SELECT COUNT(*) FROM quizzes WHERE user_id=?) AS quizzes_created, "
+        "(SELECT COUNT(*) FROM exam_results WHERE user_id=?) AS exams_taken, "
+        "(SELECT COALESCE(AVG(percentage), 0) FROM exam_results WHERE user_id=?) AS avg_pct, "
+        "(SELECT COALESCE(count, 0) FROM ai_usage_daily WHERE user_id=? AND day=?) AS ai_used_today",
+        (uid, uid, uid, uid, day),
+    )
     detail = dict(row)
-    detail["quizzes_created"] = int(q_row["cnt"]) if q_row else 0
-    detail["exams_taken"] = int(e_row["cnt"]) if e_row else 0
-    detail["avg_exam_score"] = round(float(e_row["avg_pct"] or 0)) if e_row else 0
-    detail["ai_used_today"] = int(ai_row["count"]) if ai_row else 0
+    detail["quizzes_created"] = int(agg["quizzes_created"] or 0) if agg else 0
+    detail["exams_taken"] = int(agg["exams_taken"] or 0) if agg else 0
+    detail["avg_exam_score"] = round(float(agg["avg_pct"] or 0)) if agg else 0
+    detail["ai_used_today"] = int(agg["ai_used_today"] or 0) if agg else 0
     return detail
 
 
@@ -1654,23 +1787,26 @@ async def fetch_group_poll_leaderboard(chat_id: int, limit: int = 15) -> List[Di
 async def get_group_analytics(chat_id: int) -> Dict[str, Any]:
     """Return aggregate live analytics for a group or channel."""
     be = await DB.backend()
-    p_row = await be.fetchone("SELECT COUNT(*) AS cnt FROM published_polls WHERE chat_id=?", (int(chat_id),))
-    s_row = await be.fetchone(
-        "SELECT COALESCE(SUM(total), 0) AS answers, COALESCE(SUM(correct), 0) AS correct, "
-        "COUNT(*) AS players FROM group_scores WHERE chat_id=?",
-        (int(chat_id),),
+    cid = int(chat_id)
+    row = await be.fetchone(
+        "SELECT "
+        "(SELECT COUNT(*) FROM published_polls WHERE chat_id=?) AS tracked_polls, "
+        "(SELECT COALESCE(SUM(total), 0) FROM group_scores WHERE chat_id=?) AS answers, "
+        "(SELECT COALESCE(SUM(correct), 0) FROM group_scores WHERE chat_id=?) AS correct, "
+        "(SELECT COUNT(*) FROM group_scores WHERE chat_id=?) AS players, "
+        "(SELECT COALESCE(sent, 0) FROM channel_stats WHERE chat_id=?) AS total_sent",
+        (cid, cid, cid, cid, cid),
     )
-    c_row = await be.fetchone("SELECT sent FROM channel_stats WHERE chat_id=?", (int(chat_id),))
-    answers = int(s_row["answers"] or 0) if s_row else 0
-    correct = int(s_row["correct"] or 0) if s_row else 0
+    answers = int(row["answers"] or 0) if row else 0
+    correct = int(row["correct"] or 0) if row else 0
     return {
-        "chat_id": int(chat_id),
-        "total_sent": int(c_row["sent"] or 0) if c_row else 0,
-        "tracked_polls": int(p_row["cnt"] or 0) if p_row else 0,
+        "chat_id": cid,
+        "total_sent": int(row["total_sent"] or 0) if row else 0,
+        "tracked_polls": int(row["tracked_polls"] or 0) if row else 0,
         "total_answers": answers,
         "total_correct": correct,
         "accuracy": round((correct / answers) * 100) if answers > 0 else 0,
-        "unique_players": int(s_row["players"] or 0) if s_row else 0,
+        "unique_players": int(row["players"] or 0) if row else 0,
         "settings": await get_group_settings(chat_id),
     }
 
@@ -1791,9 +1927,13 @@ async def get_detailed_analytics() -> Dict[str, Any]:
     ov = await get_admin_overview()
     week_ago = int(time.time()) - (7 * 86400)
 
-    r_7d = await be.fetchone("SELECT COUNT(*) AS cnt FROM user_settings WHERE last_seen >= ?", (week_ago,))
-    r_avg = await be.fetchone("SELECT COALESCE(AVG(percentage), 0) AS avg_pct FROM exam_results")
-    r_bc = await be.fetchone("SELECT COUNT(*) AS cnt FROM broadcast_history")
+    agg = await be.fetchone(
+        "SELECT "
+        "(SELECT COUNT(*) FROM user_settings WHERE last_seen >= ?) AS active_7d, "
+        "(SELECT COALESCE(AVG(percentage), 0) FROM exam_results) AS avg_pct, "
+        "(SELECT COUNT(*) FROM broadcast_history) AS total_broadcasts",
+        (week_ago,),
+    )
     top_cats = await list_categories(user_id=None, limit=5)
     top_users = await be.fetchall(
         "SELECT us.user_id, us.display_name, us.username, COALESCE(st.sent, 0) AS sent "
@@ -1803,9 +1943,9 @@ async def get_detailed_analytics() -> Dict[str, Any]:
     top_chats, _ = await list_managed_chats(active_only=True, limit=5, offset=0)
 
     data = dict(ov)
-    data["active_7d"] = int(r_7d["cnt"]) if r_7d else 0
-    data["avg_exam_score"] = round(float(r_avg["avg_pct"] or 0)) if r_avg else 0
-    data["total_broadcasts"] = int(r_bc["cnt"]) if r_bc else 0
+    data["active_7d"] = int(agg["active_7d"] or 0) if agg else 0
+    data["avg_exam_score"] = round(float(agg["avg_pct"] or 0)) if agg else 0
+    data["total_broadcasts"] = int(agg["total_broadcasts"] or 0) if agg else 0
     data["top_categories"] = top_cats
     data["top_users"] = top_users
     data["top_chats"] = top_chats
@@ -1871,50 +2011,51 @@ async def fetch_audit_logs(limit: int = 30) -> List[Dict[str, Any]]:
 
 
 async def get_admin_overview() -> Dict[str, Any]:
-    """Aggregate live metrics for Telegram /admin and Web Admin Dashboard."""
+    """Aggregate live metrics for Telegram /admin and Web Admin Dashboard in a single query."""
     be = await DB.backend()
     now = int(time.time())
     day_ago = now - 86400
 
-    async def _count(sql: str, params: Tuple[Any, ...] = ()) -> int:
-        row = await be.fetchone(sql, params)
-        if not row:
-            return 0
-        val = next(iter(row.values()), 0)
-        return int(val or 0)
-
     cfg = await get_all_bot_config()
-    total_channels_only = await _count(
-        "SELECT COUNT(*) FROM known_channels kc "
-        "LEFT JOIN group_settings gs ON kc.chat_id = gs.chat_id "
-        "WHERE LOWER(COALESCE(NULLIF(kc.chat_type, ''), gs.chat_type, '')) = 'channel'"
+    row = await be.fetchone(
+        "SELECT "
+        "(SELECT COUNT(*) FROM user_settings) AS total_users, "
+        "(SELECT COUNT(*) FROM user_settings WHERE last_seen >= ?) AS active_24h, "
+        "(SELECT COUNT(*) FROM user_settings WHERE is_banned = 1) AS banned_users, "
+        "(SELECT COUNT(*) FROM user_settings WHERE is_vip = 1) AS vip_users, "
+        "(SELECT COUNT(*) FROM quizzes) AS total_quizzes, "
+        "(SELECT COUNT(*) FROM exam_results) AS total_exams, "
+        "(SELECT COUNT(*) FROM known_channels kc LEFT JOIN group_settings gs ON kc.chat_id = gs.chat_id "
+        " WHERE LOWER(COALESCE(NULLIF(kc.chat_type, ''), gs.chat_type, '')) = 'channel') AS total_channels_only, "
+        "(SELECT COUNT(*) FROM known_channels kc LEFT JOIN group_settings gs ON kc.chat_id = gs.chat_id "
+        " WHERE LOWER(COALESCE(NULLIF(kc.chat_type, ''), gs.chat_type, 'group')) IN ('group', 'supergroup', '')) AS total_groups_only, "
+        "(SELECT COUNT(*) FROM known_channels kc LEFT JOIN group_settings gs ON kc.chat_id = gs.chat_id "
+        " WHERE COALESCE(kc.is_active, 1) = 1 AND COALESCE(gs.is_active, 1) = 1) AS active_chats, "
+        "(SELECT COALESCE(SUM(total), 0) FROM group_scores) AS total_poll_answers, "
+        "(SELECT COUNT(*) FROM bot_admins) AS dynamic_admins, "
+        "(SELECT COALESCE(SUM(sent), 0) FROM target_stats) AS total_published, "
+        "(SELECT COUNT(*) FROM active_sessions WHERE expires_at > ?) AS active_sessions",
+        (day_ago, now),
     )
-    total_groups_only = await _count(
-        "SELECT COUNT(*) FROM known_channels kc "
-        "LEFT JOIN group_settings gs ON kc.chat_id = gs.chat_id "
-        "WHERE LOWER(COALESCE(NULLIF(kc.chat_type, ''), gs.chat_type, 'group')) IN ('group', 'supergroup', '')"
-    )
-    active_chats = await _count(
-        "SELECT COUNT(*) FROM known_channels kc "
-        "LEFT JOIN group_settings gs ON kc.chat_id = gs.chat_id "
-        "WHERE COALESCE(kc.is_active, 1) = 1 AND COALESCE(gs.is_active, 1) = 1"
-    )
+    row = row or {}
+    total_channels_only = int(row.get("total_channels_only") or 0)
+    total_groups_only = int(row.get("total_groups_only") or 0)
     return {
-        "total_users": await _count("SELECT COUNT(*) FROM user_settings"),
-        "active_24h": await _count("SELECT COUNT(*) FROM user_settings WHERE last_seen >= ?", (day_ago,)),
-        "banned_users": await _count("SELECT COUNT(*) FROM user_settings WHERE is_banned = 1"),
-        "vip_users": await _count("SELECT COUNT(*) FROM user_settings WHERE is_vip = 1"),
-        "total_quizzes": await _count("SELECT COUNT(*) FROM quizzes"),
-        "total_exams": await _count("SELECT COUNT(*) FROM exam_results"),
+        "total_users": int(row.get("total_users") or 0),
+        "active_24h": int(row.get("active_24h") or 0),
+        "banned_users": int(row.get("banned_users") or 0),
+        "vip_users": int(row.get("vip_users") or 0),
+        "total_quizzes": int(row.get("total_quizzes") or 0),
+        "total_exams": int(row.get("total_exams") or 0),
         "total_channels": total_channels_only + total_groups_only,
         "total_channels_only": total_channels_only,
         "total_groups": total_groups_only,
-        "active_chats": active_chats,
-        "total_poll_answers": await _count("SELECT COALESCE(SUM(total), 0) FROM group_scores"),
-        "dynamic_admins": await _count("SELECT COUNT(*) FROM bot_admins"),
+        "active_chats": int(row.get("active_chats") or 0),
+        "total_poll_answers": int(row.get("total_poll_answers") or 0),
+        "dynamic_admins": int(row.get("dynamic_admins") or 0),
         "force_sub_channel": cfg.get("force_sub_channel", ""),
-        "total_published": await _count("SELECT COALESCE(SUM(sent), 0) FROM target_stats"),
-        "active_sessions": await _count("SELECT COUNT(*) FROM active_sessions WHERE expires_at > ?", (now,)),
+        "total_published": int(row.get("total_published") or 0),
+        "active_sessions": int(row.get("active_sessions") or 0),
         "db_backend": be.backend_name,
         "db_persistent": be.is_persistent,
         "db_warning": DB.storage_warning(),

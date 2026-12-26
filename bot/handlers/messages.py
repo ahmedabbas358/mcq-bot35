@@ -193,6 +193,95 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if not raw_text:
         return
 
+    # Group / Supergroup zero-DB fast-path: skip irrelevant chatter before touching DB/guards
+    if chat.type != ChatType.PRIVATE:
+        bot_username = context.bot_data.get("bot_username") or getattr(context.bot, "username", None)
+        bot_id = context.bot_data.get("bot_id") or getattr(context.bot, "id", None)
+        if not bot_username or not bot_id:
+            me = await context.bot.get_me()
+            bot_username = getattr(me, "username", "") or ""
+            bot_id = getattr(me, "id", None)
+        if bot_username:
+            context.bot_data["bot_username"] = bot_username
+        if bot_id:
+            context.bot_data["bot_id"] = bot_id
+
+        targeted = message_targets_bot(message, bot_id, bot_username)
+        cleaned_text = remove_bot_mentions(raw_text, bot_username) if targeted else raw_text
+        group_inline_request = detect_inline_ai_request(cleaned_text)
+        is_mcq_candidate = False if (targeted or group_inline_request) else looks_like_mcq_batch(raw_text)
+        if not targeted and not group_inline_request and not is_mcq_candidate:
+            return
+
+        lang = await resolve_user_lang(user.id, getattr(user, "language_code", None), raw_text) if user else infer_lang(None, raw_text)
+        if not await enforce_guards(update, context, lang=lang):
+            return
+
+        await _throttled_upsert_chat(chat)
+        group_cfg = await get_group_settings(
+            chat.id,
+            title=resolve_chat_title(chat),
+            chat_type=str(getattr(chat, "type", "group")),
+            username=(getattr(chat, "username", "") or "").strip().lstrip("@"),
+        )
+        if not group_cfg.get("enabled", True) and not (user and await is_admin_async(user.id)):
+            return
+        if group_cfg.get("admin_only") and user and not await _is_group_admin(context.bot, chat.id, user.id):
+            return
+
+        del_override = bool(group_cfg.get("auto_delete_source", False))
+        if not targeted:
+            global_auto_parse = (await get_bot_config("global_group_auto_parse", "true") or "true").strip().lower() in {"1", "true", "yes", "on"}
+            auto_parse_enabled = GROUP_AUTO_PARSE_MCQS and global_auto_parse and group_cfg.get("auto_parse", True)
+            if auto_parse_enabled and group_inline_request and user:
+                await run_ai_flow(
+                    message=message,
+                    context=context,
+                    owner_user_id=user.id,
+                    lang=lang,
+                    mode=group_inline_request[0],
+                    payload=group_inline_request[1],
+                    explicit_target=chat.id,
+                )
+                return
+            if auto_parse_enabled and is_mcq_candidate:
+                await enqueue_mcq(
+                    message,
+                    context,
+                    explicit_target=chat.id,
+                    owner_user_id=user.id if user else 0,
+                    is_private=False,
+                    notify_fail=True,
+                    text_override=raw_text,
+                    delete_source_override=del_override,
+                )
+                return
+            return
+
+        if group_inline_request and user:
+            await run_ai_flow(
+                message=message,
+                context=context,
+                owner_user_id=user.id,
+                lang=lang,
+                mode=group_inline_request[0],
+                payload=group_inline_request[1],
+                explicit_target=chat.id,
+            )
+            return
+
+        await enqueue_mcq(
+            message,
+            context,
+            explicit_target=chat.id,
+            owner_user_id=user.id if user else 0,
+            is_private=False,
+            notify_fail=True,
+            text_override=cleaned_text,
+            delete_source_override=del_override,
+        )
+        return
+
     lang = await resolve_user_lang(user.id, getattr(user, "language_code", None), raw_text) if user else infer_lang(None, raw_text)
     if not await enforce_guards(update, context, lang=lang):
         return
@@ -336,84 +425,6 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             return
         await enqueue_mcq(message, context, owner_user_id=user.id if user else 0, is_private=True, notify_fail=True)
         return
-
-    # Group / Supergroup flow
-    await _throttled_upsert_chat(chat)
-    group_cfg = await get_group_settings(
-        chat.id,
-        title=resolve_chat_title(chat),
-        chat_type=str(getattr(chat, "type", "group")),
-        username=(getattr(chat, "username", "") or "").strip().lstrip("@"),
-    )
-    if not group_cfg.get("enabled", True) and not (user and await is_admin_async(user.id)):
-        return
-    if group_cfg.get("admin_only") and user and not await _is_group_admin(context.bot, chat.id, user.id):
-        return
-
-    bot_username = context.bot_data.get("bot_username")
-    bot_id = context.bot_data.get("bot_id")
-    if not bot_username or not bot_id:
-        me = await context.bot.get_me()
-        bot_username = me.username
-        bot_id = me.id
-        context.bot_data["bot_username"] = bot_username
-        context.bot_data["bot_id"] = bot_id
-
-    targeted = message_targets_bot(message, bot_id, bot_username)
-    cleaned_text = remove_bot_mentions(raw_text, bot_username) if targeted else raw_text
-    inline_request = detect_inline_ai_request(cleaned_text)
-    del_override = bool(group_cfg.get("auto_delete_source", False))
-
-    if not targeted:
-        global_auto_parse = (await get_bot_config("global_group_auto_parse", "true") or "true").strip().lower() in {"1", "true", "yes", "on"}
-        auto_parse_enabled = GROUP_AUTO_PARSE_MCQS and global_auto_parse and group_cfg.get("auto_parse", True)
-        if auto_parse_enabled and inline_request and user:
-            await run_ai_flow(
-                message=message,
-                context=context,
-                owner_user_id=user.id,
-                lang=lang,
-                mode=inline_request[0],
-                payload=inline_request[1],
-                explicit_target=chat.id,
-            )
-            return
-        if auto_parse_enabled and looks_like_mcq_batch(raw_text):
-            await enqueue_mcq(
-                message,
-                context,
-                explicit_target=chat.id,
-                owner_user_id=user.id if user else 0,
-                is_private=False,
-                notify_fail=True,
-                text_override=raw_text,
-                delete_source_override=del_override,
-            )
-            return
-        return
-
-    if inline_request and user:
-        await run_ai_flow(
-            message=message,
-            context=context,
-            owner_user_id=user.id,
-            lang=lang,
-            mode=inline_request[0],
-            payload=inline_request[1],
-            explicit_target=chat.id,
-        )
-        return
-
-    await enqueue_mcq(
-        message,
-        context,
-        explicit_target=chat.id,
-        owner_user_id=user.id if user else 0,
-        is_private=False,
-        notify_fail=True,
-        text_override=cleaned_text,
-        delete_source_override=del_override,
-    )
 
 
 async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

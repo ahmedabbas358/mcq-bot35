@@ -4,6 +4,7 @@ backends via AsyncOpenAI, with timeouts, multi-provider failover, structured res
 objects (no global race condition), and offline heuristic fallback.
 """
 
+import asyncio
 from dataclasses import dataclass
 import json
 import logging
@@ -172,8 +173,14 @@ def clear_ai_backend_failure(settings: Optional[UserSettings] = None, model_over
 def _get_client_for(api_key: str, base_url: Optional[str]) -> Optional[Any]:
     if not api_key or AsyncOpenAI is None:
         return None
-    cache_key = (api_key, base_url or "")
+    try:
+        loop_id = id(asyncio.get_running_loop())
+    except RuntimeError:
+        loop_id = 0
+    cache_key = (api_key, base_url or "", loop_id)
     if cache_key not in _async_clients:
+        if len(_async_clients) > 32:
+            _async_clients.clear()
         kwargs: Dict[str, Any] = {
             "api_key": api_key,
             "timeout": AI_REQUEST_TIMEOUT,

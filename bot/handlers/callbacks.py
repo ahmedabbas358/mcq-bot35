@@ -22,7 +22,7 @@ except ImportError:
 from bot.config import OPENAI_MODEL
 from bot.constants import AI_PROVIDER_CATALOG
 from bot.core.formatting import esc, safe_edit, safe_reply
-from bot.core.middleware import enforce_guards, has_permission_async, is_admin
+from bot.core.middleware import enforce_guards, has_permission_async, is_admin_async
 from bot.database import (
     DB,
     fetch_quiz,
@@ -559,7 +559,7 @@ async def callback_query_handler(update: Update, context: ContextTypes.DEFAULT_T
         # Export formats
         if data.startswith("export:") and user and query.message:
             fmt = data.split(":", 1)[1]
-            quizzes = await fetch_user_quizzes(None if is_admin(user.id) else user.id, limit=500)
+            quizzes = await fetch_user_quizzes(None if await is_admin_async(user.id) else user.id, limit=500)
             if not quizzes:
                 await answer_once(get_text("export_empty", lang), show_alert=True)
                 return

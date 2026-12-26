@@ -93,7 +93,9 @@ deleted_source_messages: Set[Tuple[int, int]] = set()
 quiz_answer_rotation_state: Dict[str, int] = defaultdict(int)
 group_interlude_state: Dict[str, Dict[str, int]] = defaultdict(dict)
 _global_send_semaphore: Optional[asyncio.Semaphore] = None
+_global_send_semaphore_loop: Optional[asyncio.AbstractEventLoop] = None
 _group_interlude_lock: Optional[asyncio.Lock] = None
+_group_interlude_lock_loop: Optional[asyncio.AbstractEventLoop] = None
 
 # Chat metadata cache: str(target) -> (chat_type, expires_at)
 _CHAT_TYPE_CACHE_TTL = 600.0
@@ -101,16 +103,20 @@ _chat_type_cache: Dict[str, Tuple[str, float]] = {}
 
 
 def _get_send_semaphore() -> asyncio.Semaphore:
-    global _global_send_semaphore
-    if _global_send_semaphore is None:
+    global _global_send_semaphore, _global_send_semaphore_loop
+    loop = asyncio.get_running_loop()
+    if _global_send_semaphore is None or _global_send_semaphore_loop is not loop:
         _global_send_semaphore = asyncio.Semaphore(GLOBAL_SEND_LIMIT)
+        _global_send_semaphore_loop = loop
     return _global_send_semaphore
 
 
 def _get_interlude_lock() -> asyncio.Lock:
-    global _group_interlude_lock
-    if _group_interlude_lock is None:
+    global _group_interlude_lock, _group_interlude_lock_loop
+    loop = asyncio.get_running_loop()
+    if _group_interlude_lock is None or _group_interlude_lock_loop is not loop:
         _group_interlude_lock = asyncio.Lock()
+        _group_interlude_lock_loop = loop
     return _group_interlude_lock
 
 
@@ -354,7 +360,14 @@ async def deliver_quiz_item(
                             **msg_kwargs,
                         )
 
-                await maybe_send_group_interlude(context, target, target_chat_type, resolved_owner_settings, item.lang)
+                await maybe_send_group_interlude(
+                    context,
+                    target,
+                    target_chat_type,
+                    resolved_owner_settings,
+                    item.lang,
+                    chat_settings=chat_cfg,
+                )
 
                 wait_interval = FAST_SEND_INTERVAL if resolved_owner_settings.delivery_mode == "fast" else SEND_INTERVAL
                 if wait_interval > 0:
@@ -574,6 +587,8 @@ async def maybe_send_group_interlude(
     target_chat_type: str,
     owner_settings: UserSettings,
     lang: str,
+    *,
+    chat_settings: Optional[Dict] = None,
 ) -> None:
     if target_chat_type not in {ChatType.GROUP, ChatType.SUPERGROUP}:
         return
@@ -584,7 +599,7 @@ async def maybe_send_group_interlude(
 
     if isinstance(target, int) and target < 0:
         with contextlib.suppress(Exception):
-            gcfg = await get_group_settings(target)
+            gcfg = chat_settings if isinstance(chat_settings, dict) else await get_group_settings(target)
             if gcfg.get("fun_breaks"):
                 fun_enabled = True
                 interval = max(1, min(30, int(gcfg.get("fun_interval") or interval)))

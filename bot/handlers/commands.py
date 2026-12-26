@@ -44,7 +44,7 @@ from bot.constants import (
     FREE_MODEL_CATALOG,
 )
 from bot.core.formatting import esc, safe_reply
-from bot.core.middleware import enforce_guards, is_admin
+from bot.core.middleware import enforce_guards, is_admin_async
 from bot.database import (
     DB,
     check_and_consume_ai_quota,
@@ -55,6 +55,7 @@ from bot.database import (
     fetch_user_quizzes,
     get_bot_config,
     get_user_settings,
+    is_user_vip,
     list_categories,
     resolve_user_lang,
     search_quizzes,
@@ -718,8 +719,9 @@ async def run_ai_flow(
     payload: str,
     explicit_target: Optional[Target] = None,
 ) -> None:
+    user_is_admin = await is_admin_async(owner_user_id)
     global_ai = (await get_bot_config("global_ai_enabled", "true") or "true").strip().lower() in {"1", "true", "yes", "on"}
-    if not global_ai and not is_admin(owner_user_id):
+    if not global_ai and not user_is_admin:
         await send_text_reply(message, get_text("ai_disabled_global", lang))
         return
 
@@ -733,7 +735,8 @@ async def run_ai_flow(
         await send_text_reply(message, get_text("ai_usage_topic" if mode == "topic" else "ai_usage_text", lang))
         return
 
-    allowed, used, limit = await check_and_consume_ai_quota(owner_user_id, is_admin_or_vip=is_admin(owner_user_id))
+    is_privileged = user_is_admin or (await is_user_vip(owner_user_id) if owner_user_id else False)
+    allowed, used, limit = await check_and_consume_ai_quota(owner_user_id, is_admin_or_vip=is_privileged)
     if not allowed:
         await send_text_reply(message, get_text("ai_quota_exceeded", lang, used=used, limit=limit))
         return
@@ -866,8 +869,9 @@ async def study_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 
 async def run_ai_tool_flow(*, message: Message, user_id: int, lang: str, tool: str, payload: str, context: ContextTypes.DEFAULT_TYPE = None) -> None:
+    user_is_admin = await is_admin_async(user_id)
     global_ai = (await get_bot_config("global_ai_enabled", "true") or "true").strip().lower() in {"1", "true", "yes", "on"}
-    if not global_ai and not is_admin(user_id):
+    if not global_ai and not user_is_admin:
         await send_text_reply(message, get_text("ai_disabled_global", lang))
         return
 
@@ -881,7 +885,8 @@ async def run_ai_tool_flow(*, message: Message, user_id: int, lang: str, tool: s
         await run_ai_flow(message=message, context=context, owner_user_id=user_id, lang=lang, mode="quizify", payload=payload)
         return
 
-    allowed, used, limit = await check_and_consume_ai_quota(user_id, is_admin_or_vip=is_admin(user_id))
+    is_privileged = user_is_admin or (await is_user_vip(user_id) if user_id else False)
+    allowed, used, limit = await check_and_consume_ai_quota(user_id, is_admin_or_vip=is_privileged)
     if not allowed:
         await send_text_reply(message, get_text("ai_quota_exceeded", lang, used=used, limit=limit))
         return
@@ -1049,7 +1054,7 @@ async def export_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     fmt_arg = context.args[0].lower() if context.args else ""
     if fmt_arg in {"json", "csv", "gift", "text", "txt", "moodle", "anki", "anki_tsv", "tsv", "html"}:
-        quizzes = await fetch_user_quizzes(None if is_admin(user.id) else user.id, limit=500)
+        quizzes = await fetch_user_quizzes(None if await is_admin_async(user.id) else user.id, limit=500)
         if not quizzes:
             await send_text_reply(message, get_text("export_empty", lang))
             return

@@ -415,5 +415,371 @@ class TestPersistenceAndAdminAccuracy(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Neon", hl_txt)
 
 
+class TestPerformanceAndReliabilityFixes(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self._tmpdir.name, "perf_test.db")
+        invalidate_tracking_caches()
+        await DB.reset(self.db_path)
+        await init_db()
+
+    async def asyncTearDown(self):
+        await DB.reset(None)
+        invalidate_tracking_caches()
+        self._tmpdir.cleanup()
+
+    async def test_init_db_postgres_batched_introspection_and_fast_path(self):
+        from bot.database import SCHEMA_VERSION, get_all_bot_config
+
+        executed = []
+        fetched_one = []
+        fetched_all = []
+        schema_ver_holder = {"value": None}
+
+        class _FakePgBackend:
+            backend_name = "postgres"
+            dialect = "postgres"
+            is_persistent = True
+
+            async def connect(self):
+                return None
+
+            async def close(self):
+                return None
+
+            async def commit(self):
+                return None
+
+            async def execute(self, sql, params=()):
+                executed.append((sql, params))
+                if "INSERT INTO bot_config" in sql and params and params[0] == "_schema_version":
+                    schema_ver_holder["value"] = params[1]
+
+            async def fetchone(self, sql, params=()):
+                fetched_one.append((sql, params))
+                if "FROM bot_config" in sql and params and params[0] == "_schema_version":
+                    if schema_ver_holder["value"] is not None:
+                        return {"value": schema_ver_holder["value"]}
+                    return None
+                return None
+
+            async def fetchall(self, sql, params=()):
+                fetched_all.append((sql, params))
+                if "information_schema.columns" in sql:
+                    return []
+                if "FROM bot_config" in sql:
+                    return [{"key": "_schema_version", "value": SCHEMA_VERSION}, {"key": "default_signature", "value": "@TestSig"}]
+                return []
+
+        fake_be = _FakePgBackend()
+        orig_backend = DB._backend
+        orig_init = DB._initialized
+        try:
+            DB._backend = fake_be
+            DB._initialized = False
+            await init_db(force=False)
+            info_queries = [q for q, _ in fetched_all if "information_schema.columns" in q]
+            self.assertEqual(len(info_queries), 1)
+            self.assertEqual(schema_ver_holder["value"], SCHEMA_VERSION)
+
+            # Reset _initialized to simulate cold serverless container with already-migrated schema
+            executed.clear()
+            fetched_one.clear()
+            fetched_all.clear()
+            DB._initialized = False
+            await init_db(force=False)
+            self.assertEqual(len(fetched_one), 1)
+            self.assertEqual(len(executed), 0)
+            self.assertEqual(len(fetched_all), 0)
+            self.assertTrue(DB._initialized)
+
+            # Internal _schema_version key must not leak into public bot config
+            cfg = await get_all_bot_config()
+            self.assertNotIn("_schema_version", cfg)
+            self.assertEqual(cfg["default_signature"], "@TestSig")
+        finally:
+            DB._backend = orig_backend
+            DB._initialized = orig_init
+
+    async def test_bot_config_ttl_cache_and_invalidation(self):
+        from bot.database import get_all_bot_config, get_bot_config, set_bot_config
+
+        await set_bot_config("default_signature", "@First")
+        be = await DB.backend()
+        orig_fetchall = be.fetchall
+        call_count = 0
+
+        async def _counting_fetchall(sql, params=()):
+            nonlocal call_count
+            if "FROM bot_config" in sql:
+                call_count += 1
+            return await orig_fetchall(sql, params)
+
+        with patch.object(be, "fetchall", side_effect=_counting_fetchall):
+            self.assertEqual(await get_bot_config("default_signature"), "@First")
+            self.assertEqual(await get_bot_config("maintenance_mode", "false"), "false")
+            cfg = await get_all_bot_config()
+            self.assertEqual(cfg["default_signature"], "@First")
+            self.assertEqual(call_count, 1)
+
+            # set_bot_config invalidates cache immediately
+            await set_bot_config("default_signature", "@Second")
+            self.assertEqual(await get_bot_config("default_signature"), "@Second")
+            self.assertEqual(call_count, 2)
+
+        # DB.reset clears cache immediately
+        await DB.reset(self.db_path)
+        await init_db()
+        self.assertEqual(await get_bot_config("default_signature"), "@Second")
+
+    async def test_combined_aggregates_parity(self):
+        from bot.database import (
+            add_bot_admin,
+            check_and_consume_ai_quota,
+            get_detailed_analytics,
+            get_group_analytics,
+            get_user_detail,
+            record_broadcast_history,
+            save_quiz,
+            save_session,
+            set_user_ban,
+            set_user_vip,
+        )
+
+        await touch_user(10, display_name="Normal", username="norm")
+        await touch_user(11, display_name="Banned", username="ban_u")
+        await set_user_ban(11, True)
+        await touch_user(12, display_name="VIP User", username="vip_u")
+        await set_user_vip(12, True)
+        await save_quiz("q_agg_1", "Q1?", ["A", "B", "C", "D"], 0, user_id=10, category="Science")
+        await save_quiz("q_agg_2", "Q2?", ["A", "B", "C", "D"], 1, user_id=12, category="Science")
+        await save_exam_result(10, 10, "Normal", 4, 5, 80, 42)
+        await record_stats(10, -100111, "supergroup", "Study Group")
+        await record_stats(10, -100222, "channel", "Quiz Channel")
+        await update_group_settings(-100111, title="Study Group", chat_type="supergroup", is_active=True)
+        await update_group_settings(-100222, title="Quiz Channel", chat_type="channel", is_active=True)
+        await register_published_poll("poll_agg_1", "q_agg_1", -100111, 0, "Q1?")
+        await record_poll_answer("poll_agg_1", 10, "Normal", 0)
+        await add_bot_admin(20, added_by=10, note="mod")
+        await save_session("sess_live", "exam", 10, 10, {"ok": True}, ttl_seconds=600)
+        await record_broadcast_history(10, "all", "hello", 2, 2, 0, 0)
+        await check_and_consume_ai_quota(10, is_admin_or_vip=False)
+
+        ov = await get_admin_overview()
+        self.assertEqual(ov["total_users"], 3)
+        self.assertEqual(ov["active_24h"], 3)
+        self.assertEqual(ov["banned_users"], 1)
+        self.assertEqual(ov["vip_users"], 1)
+        self.assertEqual(ov["total_quizzes"], 2)
+        self.assertEqual(ov["total_exams"], 1)
+        self.assertEqual(ov["total_groups"], 1)
+        self.assertEqual(ov["total_channels_only"], 1)
+        self.assertEqual(ov["total_channels"], 2)
+        self.assertEqual(ov["active_chats"], 2)
+        self.assertEqual(ov["total_poll_answers"], 1)
+        self.assertEqual(ov["dynamic_admins"], 1)
+        self.assertEqual(ov["total_published"], 2)
+        self.assertEqual(ov["active_sessions"], 1)
+
+        det = await get_detailed_analytics()
+        self.assertEqual(det["active_7d"], 3)
+        self.assertEqual(det["avg_exam_score"], 80)
+        self.assertEqual(det["total_broadcasts"], 1)
+
+        gan = await get_group_analytics(-100111)
+        self.assertEqual(gan["total_sent"], 1)
+        self.assertEqual(gan["tracked_polls"], 1)
+        self.assertEqual(gan["total_answers"], 1)
+        self.assertEqual(gan["total_correct"], 1)
+        self.assertEqual(gan["accuracy"], 100)
+        self.assertEqual(gan["unique_players"], 1)
+
+        ud = await get_user_detail(10)
+        self.assertEqual(ud["quizzes_created"], 1)
+        self.assertEqual(ud["exams_taken"], 1)
+        self.assertEqual(ud["avg_exam_score"], 80)
+        self.assertEqual(ud["ai_used_today"], 1)
+
+    async def test_cold_start_coadmin_and_vip_ai_quota_bypass(self):
+        from bot.core.middleware import invalidate_admin_cache
+        from bot.database import add_bot_admin, save_quiz, set_bot_config, set_user_vip
+        from bot.handlers import bank as bank_mod
+
+        coadmin_id = 4401
+        owner_quiz_owner = 4402
+        vip_id = 4403
+        regular_id = 4404
+
+        await save_quiz("qz_other", "Capital of Sudan?", ["Khartoum", "Cairo", "Riyadh", "Doha"], 0, user_id=owner_quiz_owner)
+        await add_bot_admin(coadmin_id, added_by=1339627053, note="co")
+        await set_user_vip(vip_id, True)
+        await set_bot_config("global_ai_enabled", "false")
+        await set_bot_config("ai_daily_quota", "1")
+        # Simulate fresh serverless cold start with empty dynamic admin cache
+        invalidate_admin_cache()
+
+        # Co-admin sees all quizzes in bank even with empty cache
+        bank_txt, _ = await bank_mod._render_bank_page(coadmin_id, "en")
+        self.assertIn("Capital of Sudan?", bank_txt)
+
+        # Co-admin exports all quizzes via /export
+        exp_msg = SimpleNamespace(reply_document=AsyncMock(), reply_text=AsyncMock(), chat=SimpleNamespace(id=coadmin_id, type="private"), text="/export json")
+        exp_upd = SimpleNamespace(effective_message=exp_msg, effective_user=SimpleNamespace(id=coadmin_id, language_code="en", full_name="Co", username="co"), effective_chat=exp_msg.chat)
+        exp_ctx = SimpleNamespace(args=["json"], bot=SimpleNamespace())
+        await commands_mod.export_handler(exp_upd, exp_ctx)
+        exp_msg.reply_document.assert_awaited_once()
+
+        # Co-admin bypasses global_ai_enabled=false
+        invalidate_admin_cache()
+        ai_msg_co = SimpleNamespace(reply_text=AsyncMock(), chat=SimpleNamespace(id=coadmin_id, type="private"), message_id=1)
+        with patch.object(commands_mod, "enqueue_quiz_items", new=AsyncMock(return_value=1)):
+            await commands_mod.run_ai_flow(
+                message=ai_msg_co,
+                context=SimpleNamespace(bot=SimpleNamespace()),
+                owner_user_id=coadmin_id,
+                lang="en",
+                mode="topic",
+                payload="1 math",
+            )
+        joined_co = " ".join(str(c.args[0]) for c in ai_msg_co.reply_text.await_args_list)
+        self.assertNotIn("disabled", joined_co.lower())
+
+        # Co-admin can delete another user's quiz via bank_del callback with cold cache
+        invalidate_admin_cache()
+        fake_q = SimpleNamespace(answer=AsyncMock(), edit_message_text=AsyncMock(), message=SimpleNamespace(chat=SimpleNamespace(id=coadmin_id, type="private")))
+        await bank_mod.handle_bank_callback(fake_q, coadmin_id, "en", "bank_del:qz_other:1:")
+        fake_q.answer.assert_awaited()
+
+        # Re-enable global AI and verify VIP bypasses ai_daily_quota=1 while regular user is blocked on 2nd call
+        await set_bot_config("global_ai_enabled", "true")
+        with patch.object(commands_mod, "enqueue_quiz_items", new=AsyncMock(return_value=1)):
+            for _ in range(2):
+                vip_msg = SimpleNamespace(reply_text=AsyncMock(), chat=SimpleNamespace(id=vip_id, type="private"), message_id=2)
+                await commands_mod.run_ai_flow(
+                    message=vip_msg,
+                    context=SimpleNamespace(bot=SimpleNamespace()),
+                    owner_user_id=vip_id,
+                    lang="en",
+                    mode="topic",
+                    payload="1 physics",
+                )
+                self.assertNotIn("quota", " ".join(str(c.args[0]) for c in vip_msg.reply_text.await_args_list).lower())
+
+                vip_tool_msg = SimpleNamespace(reply_text=AsyncMock(), chat=SimpleNamespace(id=vip_id, type="private"), message_id=3)
+                await commands_mod.run_ai_tool_flow(
+                    message=vip_tool_msg,
+                    user_id=vip_id,
+                    lang="en",
+                    tool="summary",
+                    payload="Photosynthesis is the process by which plants convert light into energy.",
+                    context=SimpleNamespace(bot=SimpleNamespace()),
+                )
+                self.assertNotIn("quota", " ".join(str(c.args[0]) for c in vip_tool_msg.reply_text.await_args_list).lower())
+
+            reg_msg1 = SimpleNamespace(reply_text=AsyncMock(), chat=SimpleNamespace(id=regular_id, type="private"), message_id=4)
+            await commands_mod.run_ai_flow(
+                message=reg_msg1,
+                context=SimpleNamespace(bot=SimpleNamespace()),
+                owner_user_id=regular_id,
+                lang="en",
+                mode="topic",
+                payload="1 chemistry",
+            )
+            reg_msg2 = SimpleNamespace(reply_text=AsyncMock(), chat=SimpleNamespace(id=regular_id, type="private"), message_id=5)
+            await commands_mod.run_ai_flow(
+                message=reg_msg2,
+                context=SimpleNamespace(bot=SimpleNamespace()),
+                owner_user_id=regular_id,
+                lang="en",
+                mode="topic",
+                payload="1 chemistry",
+            )
+            joined_reg2 = " ".join(str(c.args[0]) for c in reg_msg2.reply_text.await_args_list).lower()
+            self.assertIn("quota reached", joined_reg2)
+
+    async def test_group_text_fast_path_skips_db_for_chatter(self):
+        fake_bot = SimpleNamespace(username="MCQ_Question_Creator_bot", id=777, get_me=AsyncMock(), get_chat_member=AsyncMock())
+        ctx = SimpleNamespace(bot=fake_bot, bot_data={})
+        chatter_msg = SimpleNamespace(
+            text="مرحبا شباب كيف الحال",
+            caption=None,
+            chat=SimpleNamespace(id=-100555111, type="supergroup", title="Chatter Group", username=""),
+            entities=[],
+            caption_entities=[],
+            reply_to_message=None,
+            message_id=10,
+        )
+        chatter_upd = SimpleNamespace(
+            channel_post=None,
+            effective_message=chatter_msg,
+            effective_chat=chatter_msg.chat,
+            effective_user=SimpleNamespace(id=8001, language_code="ar", full_name="Member", username="mem"),
+        )
+        with patch.object(messages_mod, "resolve_user_lang", new=AsyncMock()) as m_lang, patch.object(
+            messages_mod, "enforce_guards", new=AsyncMock()
+        ) as m_guard, patch.object(messages_mod, "get_group_settings", new=AsyncMock()) as m_gcfg:
+            await messages_mod.handle_text(chatter_upd, ctx)
+            m_lang.assert_not_awaited()
+            m_guard.assert_not_awaited()
+            m_gcfg.assert_not_awaited()
+            fake_bot.get_chat_member.assert_not_awaited()
+            fake_bot.get_me.assert_not_awaited()
+
+        # Actual MCQ batch in group still proceeds normally
+        mcq_msg = SimpleNamespace(
+            text="1. What is 2+2?\nA) 3\nB) 4\nC) 5\nAnswer: B",
+            caption=None,
+            chat=chatter_msg.chat,
+            entities=[],
+            caption_entities=[],
+            reply_to_message=None,
+            message_id=11,
+            from_user=chatter_upd.effective_user,
+        )
+        mcq_upd = SimpleNamespace(
+            channel_post=None,
+            effective_message=mcq_msg,
+            effective_chat=chatter_msg.chat,
+            effective_user=chatter_upd.effective_user,
+        )
+        with patch.object(messages_mod, "enqueue_mcq", new=AsyncMock(return_value=True)) as m_enq:
+            await messages_mod.handle_text(mcq_upd, ctx)
+            m_enq.assert_awaited_once()
+
+    def test_event_loop_aware_runtime_and_queue_locks(self):
+        import asyncio
+        from bot.core.runtime import BotRuntime
+        from bot.utils import queue_manager as qm
+
+        rt = BotRuntime()
+        results = []
+
+        async def _probe():
+            async with rt._get_lock():
+                async with qm._get_send_semaphore():
+                    async with qm._get_interlude_lock():
+                        results.append(True)
+
+        asyncio.run(_probe())
+        asyncio.run(_probe())
+        self.assertEqual(results, [True, True])
+
+    async def test_maybe_send_group_interlude_reuses_chat_settings(self):
+        from bot.utils import queue_manager as qm
+
+        owner = UserSettings(fun_breaks=False, fun_interval=6, fun_style="mixed")
+        ctx = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock()))
+        with patch.object(qm, "get_group_settings", new=AsyncMock()) as m_get:
+            await qm.maybe_send_group_interlude(
+                ctx,
+                -100333444,
+                "supergroup",
+                owner,
+                "en",
+                chat_settings={"fun_breaks": False, "fun_interval": 6, "fun_style": "mixed"},
+            )
+            m_get.assert_not_awaited()
+
+
 if __name__ == "__main__":
     unittest.main()

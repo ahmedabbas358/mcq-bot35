@@ -27,7 +27,7 @@ except ImportError:
 
 from bot.config import TELEGRAM_BOT_USERNAME, resolve_public_base_url
 from bot.core.formatting import esc, safe_edit, safe_reply
-from bot.core.middleware import is_admin
+from bot.core.middleware import enforce_guards, is_admin_async
 from bot.database import (
     delete_quiz,
     fetch_quizzes_paginated,
@@ -50,7 +50,7 @@ logger = logging.getLogger(__name__)
 
 async def _render_bank_page(user_id: int, lang: str, page: int = 1, category: str = "") -> tuple[str, Any]:
     per_page = 5
-    admin_flag = is_admin(user_id)
+    admin_flag = await is_admin_async(user_id)
     owner_filter = None if admin_flag else user_id
     items, total = await fetch_quizzes_paginated(user_id=owner_filter, category=category, page=page, per_page=per_page)
     if not items and total == 0:
@@ -87,6 +87,8 @@ async def bank_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if not user or not msg:
         return
     lang = await resolve_user_lang(user.id, getattr(user, "language_code", None), "")
+    if not await enforce_guards(update, context, lang=lang):
+        return
     category = " ".join(context.args).strip() if context.args else ""
     text, kb = await _render_bank_page(user.id, lang, page=1, category=category)
     await safe_reply(msg, text, reply_markup=kb, parse_mode="HTML")
@@ -116,7 +118,7 @@ async def handle_bank_callback(query: Any, user_id: int, lang: str, data: str) -
             qid = parts[1]
             page = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 1
             cat = parts[3] if len(parts) > 3 else ""
-            deleted = await delete_quiz(qid, user_id=user_id, is_admin=is_admin(user_id))
+            deleted = await delete_quiz(qid, user_id=user_id, is_admin=await is_admin_async(user_id))
             with contextlib.suppress(Exception):
                 await query.answer(
                     get_text("quiz_deleted", lang) if deleted else get_text("quiz_missing", lang),
@@ -130,7 +132,6 @@ async def handle_bank_callback(query: Any, user_id: int, lang: str, data: str) -
 
 
 async def _is_group_admin(bot: Any, chat_id: int, user_id: int) -> bool:
-    from bot.core.middleware import is_admin_async
     if await is_admin_async(user_id):
         return True
     try:
@@ -148,6 +149,8 @@ async def group_settings_handler(update: Update, context: ContextTypes.DEFAULT_T
     if not chat or not user or not msg:
         return
     lang = await resolve_user_lang(user.id, getattr(user, "language_code", None), "")
+    if not await enforce_guards(update, context, lang=lang):
+        return
     if chat.type not in {ChatType.GROUP, ChatType.SUPERGROUP}:
         await safe_reply(
             msg,
